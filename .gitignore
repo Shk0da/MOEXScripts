@@ -3,3 +3,5 @@
 /application.properties
 /.classifier10-tbank/
 /.classifier10-finam/
+/env.txt
+/.env.local

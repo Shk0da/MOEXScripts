@@ -9,11 +9,14 @@ import java.net.http.*;
 import java.nio.channels.*;
 import java.nio.file.*;
 import java.security.*;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
 import java.time.*;
 import java.time.temporal.*;
 import java.util.*;
 import java.util.stream.*;
 import java.util.zip.*;
+import javax.net.ssl.*;
 
 /**
  * Single-file Java 11+ MOEX Classifier10. Run from an isolated working directory with java
@@ -666,11 +669,135 @@ public class Classifier10 {
             + sha);
   }
 
-  static final HttpClient http =
-      HttpClient.newBuilder()
-          .connectTimeout(Duration.ofSeconds(8))
-          .followRedirects(HttpClient.Redirect.NEVER)
-          .build();
+  // Russian Trusted Root CA, https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt
+  // SHA-256 d26d2d0231b7c39f92cc738512ba54103519e4405d68b5bd703e9788ca8ecf31
+  static final String RU_CA =
+      "MIIFwjCCA6qgAwIBAgICEAAwDQYJKoZIhvcNAQELBQAwcDELMAkGA1UEBhMCUlUxPzA9BgNVBAoMNlRoZSBNaW5p"
+          + "c3RyeSBvZiBEaWdpdGFsIERldmVsb3BtZW50IGFuZCBDb21tdW5pY2F0aW9uczEgMB4GA1UEAwwXUnVzc2lhbiBU"
+          + "cnVzdGVkIFJvb3QgQ0EwHhcNMjIwMzAxMjEwNDE1WhcNMzIwMjI3MjEwNDE1WjBwMQswCQYDVQQGEwJSVTE/MD0G"
+          + "A1UECgw2VGhlIE1pbmlzdHJ5IG9mIERpZ2l0YWwgRGV2ZWxvcG1lbnQgYW5kIENvbW11bmljYXRpb25zMSAwHgYD"
+          + "VQQDDBdSdXNzaWFuIFRydXN0ZWQgUm9vdCBDQTCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBAMfFOZ8p"
+          + "UAL3+r2nqqE0Zp52selXsKGFYoG0GM5bwz1bSFtCt+AZQMhkWQheI3poZAToYJu69pHLKS6QXBiwBC1cvzYmUYKM"
+          + "YZC7jE5YhEU2bSL0mX7NaMxMDmH2/NwuOVRj8OImVa5s1F4Uzn4Kv3PFlDBjjSjXKVY9kmjUBsXQrIHeaqmUIsPI"
+          + "lNWUnimXS0I0abExqkbdrXbXYwCOXhOO2pDUx3ckmJlCMUGacUTnylyQW2VsJIyIGA8V0xzdaeUXg0VZ6ZmNUr5Y"
+          + "Ber/EAOLPb8NYpsAhJe2mXjMB/J9HNsoFMBFJ0lLOT/+dQvjbdRZoOT8eqJpWnVDU+QL/qEZnz57N88OWM3rabJk"
+          + "RNdU/Z7x5SFIM9FrqtN8xewsiBWBI0K6XFuOBOTD4V08o4TzJ8+Ccq5XlCUW2L48pZNCYuBDfBh7FxkB7qDgGDia"
+          + "ftEkZZfApRg2E+M9G8wkNKTPLDc4wH0FDTijhgxR3Y4PiS1HL2Zhw7bD3CbslmEGgfnnZojNkJtcLeBHBLa52/dS"
+          + "wNU4WWLubaYSiAmA9IUMX1/RpfpxOxd4Ykmhz97oFbUaDJFipIggx5sXePAlkTdWnv+RWBxlJwMQ25oEHmRguNYf"
+          + "4Zr/Rxr9cS93Y+mdXIZaBEE0KS2iLRqaOiWBki9IMQU4phqPOBAaG7A+eP8PAgMBAAGjZjBkMB0GA1UdDgQWBBTh"
+          + "0YHlzlpfBKrS6badZrHF+qwshzAfBgNVHSMEGDAWgBTh0YHlzlpfBKrS6badZrHF+qwshzASBgNVHRMBAf8ECDAG"
+          + "AQH/AgEEMA4GA1UdDwEB/wQEAwIBhjANBgkqhkiG9w0BAQsFAAOCAgEAALIY1wkilt/urfEVM5vKzr6utOeDWCUc"
+          + "zmWX/RX4ljpRdgF+5fAIS4vHtmXkqpSCOVeWUrJV9QvZn6L227ZwuE15cWi8DCDal3Ue90WgAJJZMfTshN4OI8cq"
+          + "W9E4EG9wglbEtMnObHlms8F3CHmrw3k6KmUkWGoa+/ENmcVl68u/cMRl1JbW2bM+/3A+SAg2c6iPDlehczKx2oa9"
+          + "5QW0SkPPWGuNA/CE8CpyANIhu9XFrj3RQ3EqeRcSAQQod1RNuHpfETLU/A2gMmvn/w/sx7TB3W5BPs6rprOA37tu"
+          + "tPq9u6FTZOcG1OqjC/B7yTqgI7rbyvox7DEXoX7rIiEqyNNUguTk/u3SZ4VXE2kmxdmSh3TQvybfbnXV4JbCZVaq"
+          + "iZraqc7oZMnRoWrXRG3ztbnbes/9qhRGI7PqXqeKJBztxRTEVj8ONs1dWN5szTwaPIvhkhO3CO5ErU2rVdUr89wK"
+          + "pNXbBODFKRtgxUT70YpmJ46VVaqdAhOZD9EUUn4YaeLaS8AjSF/h7UkjOibNc4qVDiPP+rkehFWM66PVnP1Msh93"
+          + "tc+taIfCEYVMxjh8zNbFuoc7fzvvrFILLe7ifvEIUqSVIC/AzplM/Jxw7buXFeGP1qVCBEHq391d/9RAfaZ12zkw"
+          + "Fsl+IKwE/OZxW8AHa9i1p4GO0YSNuczzEm4=";
+
+  // HARICA RootCA 2015, Amazon Corretto 11.0.33.1 (haricarootca2015 [jdk])
+  // SHA-256 a040929a02ce53b4acf4f2ffc6981ce4496f755e6d45fe0b2a692bcd52523f36
+  static final String FINAM_CA =
+      "MIIGCzCCA/OgAwIBAgIBADANBgkqhkiG9w0BAQsFADCBpjELMAkGA1UEBhMCR1IxDzANBgNVBAcTBkF0aGVuczFE"
+          + "MEIGA1UEChM7SGVsbGVuaWMgQWNhZGVtaWMgYW5kIFJlc2VhcmNoIEluc3RpdHV0aW9ucyBDZXJ0LiBBdXRob3Jp"
+          + "dHkxQDA+BgNVBAMTN0hlbGxlbmljIEFjYWRlbWljIGFuZCBSZXNlYXJjaCBJbnN0aXR1dGlvbnMgUm9vdENBIDIw"
+          + "MTUwHhcNMTUwNzA3MTAxMTIxWhcNNDAwNjMwMTAxMTIxWjCBpjELMAkGA1UEBhMCR1IxDzANBgNVBAcTBkF0aGVu"
+          + "czFEMEIGA1UEChM7SGVsbGVuaWMgQWNhZGVtaWMgYW5kIFJlc2VhcmNoIEluc3RpdHV0aW9ucyBDZXJ0LiBBdXRo"
+          + "b3JpdHkxQDA+BgNVBAMTN0hlbGxlbmljIEFjYWRlbWljIGFuZCBSZXNlYXJjaCBJbnN0aXR1dGlvbnMgUm9vdENB"
+          + "IDIwMTUwggIiMA0GCSqGSIb3DQEBAQUAA4ICDwAwggIKAoICAQDC+Kk/G4n8PDwEXT2QNrCROnk8ZlrvbTkBSRq0"
+          + "t89/TSNTt5AA4xMqKKYx8ZEA4yjsriFBzh/a/X0SWwGDD7mwX5nh8hKDgE0GPt+sr+ehiGsxr/CL0BgzuNtFajT0"
+          + "AoAkKAoCFZVedioNmToUW/bLy1O8E00BiDeUJRtCvCLYjqOWXjrZMts+6PAQZe104S+nfK8nNLspfZu2zwnI5dMK"
+          + "/IhlZXQK3HMcXM1AsRzUtoSMTFDPaI6oWa7CJ06CojXdFPQf/7J31Ycvqm59JCfnxssm5uX+Zwdj2EUN3TpZZTlY"
+          + "epKZcj2chF6IIbjV9Cz82XBST3i4vTwri5WY9bPRaM8gFH5MXF/ni+X1NYEZN9cRCLdmvtNKzoNXADrDgfgXy5I2"
+          + "XdGj2HUb4Ysn6npIQf1FGQatJ5lOwXBH3bWfgVMS5bGMSF0xQxfjjMZ6Y5ZLKTBOhE5iGV48zpeQpX8B653g+IuJ"
+          + "3SWYPZK2fu/Z8VFRfS0myGlZYeCsargqNhEEelC9MoS+L9xy1dcdFkfkR2YgP/SWxa+OAXqlD3pk9Q0Yh9muiNX6"
+          + "hME6wGkoLfINaFGq46V3xqSQDqE3izEjR8EJCOtu93ib14L8hCCZSRm2Ekax+0VVFqmjZaycBw/qa9wfLgZy7IaI"
+          + "EuQt218FL+TwA9MmM+eAws1CoRc0CwIDAQABo0IwQDAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjAd"
+          + "BgNVHQ4EFgQUcRVnyMjJvXVdctA4GGqd83EkVAswDQYJKoZIhvcNAQELBQADggIBAHW7bVRLqhBYRjTyYtcWNl0I"
+          + "XtVsyIe9tC5G8jH4fOpCtZMWVdyhDBKg2mF+D1hYc2Ryx+hFjtyp8iY/xnmMsVMIM4GwVhO+5lFc2JsKT0ucVlMC"
+          + "6U/2DWDqTUJV6HwbISHTGzrMd/K4kPFox/la/vot9L/J9UUbzjgQKjeKeaO04wlshYaT/4mWJ3iBj2fjRnRUjtkN"
+          + "aeJK9E10A/+yd+2VZ5fkscWrv2oj6NSU4kQoYsRL4vDY4ilrGnB+JGGTe08DMiUNRSQrlrRGar9KC/eaj8GsGsVn"
+          + "82800vpzY4zvFrCopEYq+OsS7HK07/grfoxSwIuEVPkvPuNVqNxmsdnhX9izjFk0WaSrT2y7HxjbdavYy5LNlDhh"
+          + "DgcGH0tGEPEVvo2FXDtKK4F5D7Rpn0lQl033DlZdwJVqwjbDG2jJ9SrcR5q+ss7FJej6A7na+RZukYT1HCjI/CbM"
+          + "1xyQVqdfbzoEvM14iQuODy+jqk+iGxI9FghAD/FGTNeqewjBCvVtJ94Cj8rDtSvK6evIIVM4pcw72Hc3MKJP2W/R"
+          + "8kCtQXoXxdZKNYm3QdV8hn9VTYNKpXMgwDqvkPGaJI7ZjnHKe7iG2rKPmT4dEw0SEe7Uq/DpFXYC5ODfqiAeW2GF"
+          + "ZECpkJcNrVPSWh2HagCXZWK0vm9qp/UsQu0yrbYhnr68";
+
+  static final List<String> services =
+      List.of("iss.moex.com", "invest-public-api.tbank.ru", "api.finam.ru");
+  static final Map<String, HttpClient> clients = new HashMap<>();
+
+  // Each client is scoped to one API host. The JVM's default SSLContext stays untouched.
+  static HttpClient client(URI uri) throws Exception {
+    String host = uri.getHost();
+    require("https".equals(uri.getScheme()) && host != null && services.contains(host)
+            && uri.getUserInfo() == null && (uri.getPort() == -1 || uri.getPort() == 443),
+        "Unexpected API address");
+    if (clients.containsKey(host)) return clients.get(host);
+    String embedded = host.equals("api.finam.ru") ? FINAM_CA : RU_CA;
+    X509Certificate root = (X509Certificate) CertificateFactory.getInstance("X.509")
+        .generateCertificate(new ByteArrayInputStream(Base64.getDecoder().decode(embedded)));
+    require(root.getBasicConstraints() >= 0, "Invalid embedded CA");
+    root.verify(root.getPublicKey());
+
+    TrustManagerFactory defaults = TrustManagerFactory.getInstance("PKIX");
+    defaults.init((KeyStore) null);
+    KeyStore store = KeyStore.getInstance(KeyStore.getDefaultType());
+    store.load(null, null);
+    int i = 0;
+    for (TrustManager tm : defaults.getTrustManagers()) {
+      if (tm instanceof X509TrustManager) {
+        for (X509Certificate ca : ((X509TrustManager) tm).getAcceptedIssuers()) {
+          if (!ca.equals(root)) store.setCertificateEntry("default-" + i++, ca);
+        }
+      }
+    }
+    try {
+      root.checkValidity();
+      store.setCertificateEntry("service-root", root);
+    } catch (java.security.cert.CertificateException e) {
+      System.err.println("WARNING " + host + " embedded CA outside validity period. Check clock and update script.");
+    }
+    TrustManagerFactory trust = TrustManagerFactory.getInstance("PKIX");
+    trust.init(store);
+    SSLContext tls = SSLContext.getInstance("TLS");
+    tls.init(null, trust.getTrustManagers(), null);
+    SSLParameters parameters = new SSLParameters();
+    parameters.setEndpointIdentificationAlgorithm("HTTPS");
+    HttpClient result = HttpClient.newBuilder()
+        .connectTimeout(Duration.ofSeconds(8))
+        .sslContext(tls)
+        .sslParameters(parameters)
+        .followRedirects(HttpClient.Redirect.NEVER)
+        .build();
+    clients.put(host, result);
+    return result;
+  }
+
+  static void checkSSL() throws Exception {
+    int failures = 0;
+    System.out.println("Java " + Runtime.version() + " | UTC " + Instant.now());
+    for (String host : services) {
+      URI uri = URI.create("https://" + host + "/");
+      try {
+        HttpRequest probe = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(15))
+            .method("HEAD", HttpRequest.BodyPublishers.noBody()).build();
+        HttpResponse<Void> response = client(uri).send(probe, HttpResponse.BodyHandlers.discarding());
+        SSLSession session = response.sslSession().orElseThrow();
+        X509Certificate server = (X509Certificate) session.getPeerCertificates()[0];
+        server.checkValidity();
+        System.out.printf("OK %s %s | valid until %s | HTTP %d%n",
+            host, session.getProtocol(), server.getNotAfter().toInstant(), response.statusCode());
+      } catch (Exception e) {
+        failures++;
+        Throwable cause = e;
+        while (cause.getCause() != null && cause.getCause() != cause) cause = cause.getCause();
+        System.err.println("FAIL " + host + " " + cause);
+      }
+    }
+    require(failures == 0, "TLS checks failed: " + failures);
+  }
 
   static Map<String, Object> request(String url, String key, Object body) throws Exception {
     HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(30));
@@ -678,7 +805,13 @@ public class Classifier10 {
     if (body != null)
       b.header("Content-Type", "application/json")
           .POST(HttpRequest.BodyPublishers.ofString(json(body)));
-    HttpResponse<String> r = http.send(b.build(), HttpResponse.BodyHandlers.ofString(UTF_8));
+    HttpResponse<String> r;
+    try {
+      r = client(URI.create(url)).send(b.build(), HttpResponse.BodyHandlers.ofString(UTF_8));
+    } catch (SSLException e) {
+      throw new IllegalStateException("TLS failed for " + URI.create(url).getHost()
+          + ". Run java Classifier10.java --check-ssl");
+    }
     require(r.statusCode() / 100 == 2, "HTTP " + r.statusCode() + " " + URI.create(url).getHost());
     return parse(r.body());
   }
@@ -702,6 +835,66 @@ public class Classifier10 {
 
   static Map<String, Object> f(String path, Object body) throws Exception {
     return request("https://api.finam.ru/v1/" + path, token, body);
+  }
+
+  // Read-only probe. No portfolio state, market-hours gate, orders or account details in logs.
+  static void checkApi() throws Exception {
+    String key = tb() ? "tcs" : "finam";
+    account = opt("--account", cfg.getProperty(
+        key + ".accountId", System.getenv(tb() ? "TCS_ACCOUNT_ID" : "FINAM_ACCOUNT_ID")));
+    require(account != null && account.matches("[A-Za-z0-9_-]{1,60}"), "Set account");
+    System.out.println("Checking " + broker + " account access");
+    if (tb()) {
+      token = env("TCS_API_KEY");
+      boolean found = false;
+      for (Object value : list(t("Users", "GetAccounts").get("accounts"))) {
+        Map<String, Object> a = map(value);
+        if (account.equals(a.get("id")) && "ACCOUNT_STATUS_OPEN".equals(a.get("status"))) {
+          found = true;
+          System.out.println("OK account open, full access = "
+              + "ACCOUNT_ACCESS_LEVEL_FULL_ACCESS".equals(a.get("accessLevel")));
+        }
+      }
+      require(found, "Requested account not open or inaccessible");
+      Map<String, Object> positions = t("Operations", "GetPositions", "accountId", account);
+      require(!yes(positions.get("limitsLoadingInProgress")), "Position limits still loading");
+      list(positions.get("securities"));
+      list(positions.get("futures"));
+      list(positions.get("money"));
+    } else {
+      base = "accounts/" + account;
+      token = str(request("https://api.finam.ru/v1/sessions", null,
+          obj("secret", env("FINAM_API_KEY"))).get("token"));
+      Map<String, Object> positions = f(base, null);
+      require(account.equals(positions.get("account_id")), "Account mismatch");
+      list(positions.get("positions"));
+      list(positions.get("cash"));
+    }
+    System.out.println("OK positions response");
+    for (String ticker : List.of("SBER", park)) {
+      System.out.println("Checking " + ticker);
+      Asset instrument = resolve(ticker);
+      System.out.println("OK " + instrument.s + " instrument " + instrument.board);
+    }
+    System.out.println("Checking T-Invest fundamentals");
+    tkey = System.getenv("TCS_DATA_TOKEN");
+    if (tkey == null || tkey.isBlank()) tkey = env("TCS_API_KEY");
+    String uid = null;
+    for (Object item : list(t("Instruments", "Shares",
+        "instrumentStatus", "INSTRUMENT_STATUS_BASE").get("instruments"))) {
+      Map<String, Object> s = map(item);
+      if ("SBER".equals(s.get("ticker")) && "TQBR".equals(s.get("classCode"))) {
+        uid = str(s.get("assetUid"));
+        break;
+      }
+    }
+    require(uid != null && !uid.isBlank(), "Missing SBER asset UID");
+    List<Object> stats = list(t("Instruments", "GetAssetFundamentals",
+        "assets", List.of(uid)).get("fundamentals"));
+    require(stats.size() == 1 && uid.equals(map(stats.get(0)).get("assetUid"))
+            && map(stats.get(0)).get("roe") != null && Double.isFinite(n(map(stats.get(0)).get("roe"))),
+        "Missing SBER fundamentals");
+    System.out.println("OK SBER fundamentals. Read checks complete. No orders sent.");
   }
 
   static double amount(Object x) {
@@ -1205,28 +1398,44 @@ public class Classifier10 {
     return cache.get(key);
   }
 
+  static boolean tmonListing(String ticker, String board) {
+    return ("TMON".equals(ticker) && ("TQBR".equals(board) || "TQTF".equals(board)))
+        || ("TMON@".equals(ticker) && "SPBRU".equals(board));
+  }
+
   static Asset resolve(String ticker) throws Exception {
     boolean fund = ticker.equals(park);
     String id = ticker + "@MISX", isin = tb() ? "RU000A106DL2" : "RU000A109LD6";
     if (tb()) {
-      id = null;
+      Set<String> candidates = new LinkedHashSet<>();
       for (Object o :
           list(
               t("Instruments", "FindInstrument", "query", fund ? isin : ticker)
                   .get("instruments"))) {
         Map<String, Object> a = map(o);
-        if (ticker.equals(a.get("ticker"))
-            && (fund ? "etf" : "share").equals(a.get("instrumentType"))
-            && ("TQBR".equals(a.get("classCode")) || fund && "TQTF".equals(a.get("classCode")))) {
-          require(id == null, "Ambiguous ticker");
-          id = str(a.get("uid"));
+        if (fund) {
+          if (!tmonListing((String) a.get("ticker"), (String) a.get("classCode"))) continue;
+          String uid = str(a.get("uid"));
+          Map<String, Object> d = map(t("Instruments", "GetInstrumentBy",
+              "idType", "INSTRUMENT_ID_TYPE_UID", "id", uid).get("instrument"));
+          if (uid.equals(d.get("uid")) && isin.equals(d.get("isin"))
+              && a.get("ticker").equals(d.get("ticker"))
+              && a.get("classCode").equals(d.get("classCode"))
+              && "etf".equals(d.get("instrumentType")) && "rub".equalsIgnoreCase(str(d.get("currency")))
+              && yes(d.get("apiTradeAvailableFlag")) && yes(d.get("buyAvailableFlag"))
+              && yes(d.get("sellAvailableFlag"))) candidates.add(uid);
+        } else if (ticker.equals(a.get("ticker")) && "share".equals(a.get("instrumentType"))
+            && "TQBR".equals(a.get("classCode"))) {
+          candidates.add(str(a.get("uid")));
         }
       }
-      require(id != null, "Missing ticker " + ticker);
+      require(!candidates.isEmpty(), "Missing ticker " + ticker);
+      require(candidates.size() == 1, "Ambiguous ticker " + ticker);
+      id = candidates.iterator().next();
     }
     Asset a = asset(id);
     require(
-        a.s.equals(ticker)
+        (fund && tb() ? tmonListing(a.s, a.board) && "etf".equals(a.type) : a.s.equals(ticker))
             && !a.future
             && !a.bond
             && (fund ? isin.equals(a.isin) : a.board.equals("TQBR")),
@@ -1482,7 +1691,8 @@ public class Classifier10 {
       String code =
           hash(json(List.of(account, broker, a.pos, today, picks, up, hash(json(old.data)))))
               .substring(0, 16);
-      System.out.println("Leaders " + picks + " up=" + up + " reserve=" + park + " RUB=" + a.cash);
+      System.out.println("Leaders " + picks + " up=" + up + " reserve=" + fund.s
+          + " " + fund.board + " RUB=" + a.cash);
       if (init) {
         require(code.equals(opt("--init", "")), "Preview changed");
         guard();
@@ -1575,6 +1785,7 @@ public class Classifier10 {
     Set<String> modes =
         Set.of(
             "--run",
+            "--check-api",
             "--retrain",
             "--collect",
             "--preview",
@@ -1592,6 +1803,10 @@ public class Classifier10 {
         require(++i < args.size() && !args.get(i).startsWith("--"), "Missing option value");
     }
     require(args.isEmpty() || selected == 1, "Choose exactly one mode");
+    if (args.contains("--check-api")) {
+      checkApi();
+      return;
+    }
     int year = today.getYear();
     original = parse(unpack(MODEL));
     names = list(original.get("features"));
@@ -1699,7 +1914,7 @@ public class Classifier10 {
       if (Files.exists(file("candidate.json")))
         System.out.println(json(read("candidate.json").get("comparison")));
       System.out.println(
-          "java Classifier10.java --self-test | --status | --retrain | --collect | --preview |"
+          "java Classifier10.java --check-ssl | --check-api | --self-test | --status | --retrain | --collect | --preview |"
               + " --init CODE | --run");
       System.out.println(
           "STOP="
@@ -1714,6 +1929,10 @@ public class Classifier10 {
   public static void main(String[] argv) {
     try {
       args = Arrays.asList(argv);
+      if (args.equals(List.of("--check-ssl"))) {
+        checkSSL();
+        return;
+      }
       if (Files.exists(Path.of("application.properties")))
         try (InputStream in = Files.newInputStream(Path.of("application.properties"))) {
           cfg.load(in);
