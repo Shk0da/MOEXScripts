@@ -32,14 +32,10 @@ public class Classifier10Test extends Classifier10 {
     Map<String, Long> book = new TreeMap<>(), previous;
     Map<String, Object> order;
     int submitted, statusReads, holdingsReads, fill, partialCount, marketChecks;
-    double cash = 98000, oldCash;
+    double cash = 98000, oldCash, cny;
+    Set<String> bondSales = new HashSet<>();
     String kind = "", key, id, client;
     boolean awaiting;
-
-    @Override
-    boolean tradingWindow() {
-      return true;
-    }
 
     @Override
     void pause(long millis) {}
@@ -70,7 +66,9 @@ public class Classifier10Test extends Classifier10 {
       boolean buy = str(body.get(tb() ? "direction" : "side")).endsWith("BUY");
       check(requested > 0 && requested % size(key) == 0);
       if (key.startsWith("FUT")) check(requested == 1);
-      else check(requested * price(key) <= n(cfg.getProperty("MAX_ORDER_RUB")));
+      else if (key.startsWith("BOND")) {
+        check(!buy && requested == book.get(key) && bondSales.add(key));
+      } else check(requested * price(key) <= n(cfg.getProperty("MAX_ORDER_RUB")));
       if (kind.equals("delta") && key.startsWith("STOCK"))
         check(buy && key.equals(symbol("STOCK9")) && requested == 10);
       if (kind.equals("maxlots") && buy && !key.startsWith("FUT"))
@@ -83,6 +81,7 @@ public class Classifier10Test extends Classifier10 {
       previous = new TreeMap<>(book);
       oldCash = cash;
       fill = requested;
+      if (kind.equals("bondpartial")) fill--;
       if (kind.equals("empty") || kind.equals("reject")) fill = 0;
       if (kind.equals("partial") && requested > size(key) && partialCount == 0) {
         fill = (int) size(key);
@@ -97,7 +96,8 @@ public class Classifier10Test extends Classifier10 {
         if (!key.startsWith("FUT")) {
           double cost = kind.equals("slip") && buy ? 1.001 : 1;
           if (kind.equals("jump") && key.startsWith(park)) cost = 1.02;
-          cash -= q * price(key) * cost;
+          if (key.startsWith("BOND_TQOY")) cny -= q * price(key);
+          else cash -= q * price(key) * cost;
         }
         check(cash >= 0 || kind.equals("jump"));
       }
@@ -184,7 +184,9 @@ public class Classifier10Test extends Classifier10 {
               "positions",
               securities,
               "cash",
-              List.of(obj("currency_code", "RUB", "value", available)));
+              List.of(
+                  obj("currency_code", "RUB", "value", available),
+                  obj("currency_code", "CNY", "value", cny)));
     }
 
     @Override
@@ -240,6 +242,7 @@ public class Classifier10Test extends Classifier10 {
       if (path.endsWith("/GetInstrumentBy") || path.contains("/assets/")) {
         String k = tb() ? str(b.get("id")) : path.split("/assets/")[1].split("/")[0];
         boolean future = k.startsWith("FUT");
+        boolean bond = k.startsWith("BOND_");
         if (path.endsWith("/params"))
           return obj(
               "account_id", account, "symbol", k, "trade_lot_size", size(k), "is_tradable", true);
@@ -260,13 +263,13 @@ public class Classifier10Test extends Classifier10 {
                 "classCode",
                 "TQBR",
                 "type",
-                future ? "FUT" : "EQUITY",
+                future ? "FUT" : bond ? "BONDS" : "EQUITY",
                 "mic",
                 future ? "RTSX" : "MISX",
                 "board",
-                future ? "RFUD" : "TQBR",
+                future ? "RFUD" : bond ? ticker(k).substring(5) : "TQBR",
                 "quote_currency",
-                "RUB");
+                k.startsWith("BOND_TQOY") ? "CNY" : "RUB");
         return tb() ? obj("instrument", a) : a;
       }
       if (path.endsWith("/GetTradingStatus"))
@@ -356,6 +359,14 @@ public class Classifier10Test extends Classifier10 {
               });
     }
     if (mode.equals("legacy")) Files.writeString(file("state.json"), "old file, never read");
+    if (mode.startsWith("bond")) {
+      ex.book.clear();
+      ex.book.put(symbol("BOND_TQRD"), 107L);
+      ex.book.put(symbol("BOND_TQOY"), 10L);
+      ex.book.put(symbol("BOND_TQCB"), 68L);
+      ex.book.put(symbol("BOND_TQOB"), 20L);
+      ex.cash = 80500;
+    }
     if (mode.equals("shortfund")) {
       ex.book.put(fund.key, -20L);
       ex.cash += 200;
@@ -388,6 +399,7 @@ public class Classifier10Test extends Classifier10 {
                 "slip",
                 "zero",
                 "executed",
+                "bonds",
                 "mixed",
                 "shortfund",
                 "delta",
@@ -396,7 +408,7 @@ public class Classifier10Test extends Classifier10 {
             .contains(mode);
     int unconfirmed = 0;
     try {
-      if (mode.equals("preview")) {
+      if (mode.equals("preview") || mode.equals("bondpreview")) {
         Classifier10.args = List.of("--preview");
         rebalance(top, fund, true, null);
         check(ex.submitted == 0);
@@ -405,7 +417,9 @@ public class Classifier10Test extends Classifier10 {
         check(success);
       }
     } catch (IllegalStateException e) {
-      if (success || mode.equals("preview")) throw e;
+      if (success || mode.equals("preview") || mode.equals("bondpreview")) throw e;
+      if (mode.equals("bondpartial"))
+        check(ex.submitted == 1 && e.getMessage().contains("не полностью"));
       if (Set.of("stop", "active", "unavailable", "wide").contains(mode)) check(ex.submitted == 0);
       if (mode.equals("jump")) check(ex.cash < 0 && e.getMessage().contains("below reserve"));
       if (mode.equals("missinglimit"))
@@ -434,6 +448,7 @@ public class Classifier10Test extends Classifier10 {
       check(ex.book.containsKey(fund.key) != mode.equals("zero"));
       if (mode.equals("aligned")) check(ex.submitted == 0);
       if (mode.equals("delta")) check(ex.submitted == 2);
+      if (mode.equals("bonds")) check(ex.bondSales.size() == 4 && ex.cny == 1000);
       if (mode.equals("rotate") || mode.equals("partial") || mode.equals("delta")) {
         int previous = ex.submitted;
         rebalance(top, fund, true, limits);
@@ -499,7 +514,9 @@ public class Classifier10Test extends Classifier10 {
         if (tb())
           for (String mode : List.of("unavailable", "maxlots", "missinglimit", "zero"))
             scenario(mode);
-        else scenario("executed");
+        else
+          for (String mode : List.of("executed", "bonds", "bondpartial", "bondpreview"))
+            scenario(mode);
       }
       home = Files.createTempDirectory("history-test");
       hist.clear();

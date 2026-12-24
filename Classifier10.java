@@ -34,7 +34,6 @@ public class Classifier10 {
   static Path home;
   static String broker, park, account, token, base;
   static List<String> args;
-
   static String opt(String key, String def) {
     int i = args.indexOf(key);
     if (i < 0) return def;
@@ -775,7 +774,7 @@ public class Classifier10 {
       root.checkValidity();
       store.setCertificateEntry("service-root", root);
     } catch (java.security.cert.CertificateException e) {
-      System.err.println("WARNING " + host + " embedded CA outside validity period. Check clock and update script.");
+      System.out.println("  [WARN] " + host + " — проверьте часы и срок действия встроенного сертификата.");
     }
     TrustManagerFactory trust = TrustManagerFactory.getInstance("PKIX");
     trust.init(store);
@@ -811,7 +810,7 @@ public class Classifier10 {
         failures++;
         Throwable cause = e;
         while (cause.getCause() != null && cause.getCause() != cause) cause = cause.getCause();
-        System.err.println("FAIL " + host + " " + cause);
+        System.out.println("  [ERROR] " + host + " " + cause.getClass().getSimpleName());
       }
     }
     require(failures == 0, "TLS checks failed: " + failures);
@@ -821,7 +820,7 @@ public class Classifier10 {
 
   static Map<String, Object> request(String url, String key, Object body) throws Exception {
     // Pace the single-threaded execution loop. Never automatically repeat a POST.
-    if (args.contains("--run") && !url.startsWith("https://iss.moex.com/")) {
+    if ((args.contains("--run") || args.contains("--preview")) && !url.startsWith("https://iss.moex.com/")) {
       long remaining = nextBrokerRequest - System.nanoTime();
       if (nextBrokerRequest != 0 && remaining > 0) Thread.sleep(remaining / 1_000_000 + 1);
       nextBrokerRequest = System.nanoTime() + 350_000_000L;
@@ -848,7 +847,7 @@ public class Classifier10 {
 
   static String tkey;
 
-  // The offline execution tests supply an in-memory broker and a fixed trading session.
+  // The offline execution tests supply an in-memory broker.
   static class BrokerIO {
     Map<String, Object> call(String url, String key, Object body) throws Exception {
       return request(url, key, body);
@@ -858,17 +857,14 @@ public class Classifier10 {
       Thread.sleep(millis);
     }
 
-    boolean tradingWindow() {
-      ZonedDateTime z = ZonedDateTime.now(MSK);
-      int time = z.getHour() * 100 + z.getMinute();
-      return z.toLocalDate().equals(today) && today.getDayOfWeek().getValue() < 6
-          && time >= 1010 && time <= 1730;
-    }
   }
 
   static BrokerIO io = new BrokerIO();
 
   static Map<String, Object> t(String service, String method, Object... params) throws Exception {
+    if (args.contains("--preview") && service.equals("Orders"))
+      require(Set.of("GetOrders", "GetMaxLots", "GetOrderState").contains(method),
+          "Запись в API запрещена при просмотре");
     String key = service.equals("Instruments") && tkey != null ? tkey : token;
     return io.call(
         "https://invest-public-api.tbank.ru/rest/tinkoff.public.invest.api.contract.v1."
@@ -888,7 +884,9 @@ public class Classifier10 {
   }
 
   static Map<String, Object> f(String path, Object body) throws Exception {
-    if (args.contains("--run") && System.nanoTime() - finamSessionStart >= Duration.ofMinutes(12).toNanos())
+    if (args.contains("--preview")) require(body == null, "При просмотре разрешены только GET-запросы Финама");
+    if ((args.contains("--run") || args.contains("--preview"))
+        && System.nanoTime() - finamSessionStart >= Duration.ofMinutes(12).toNanos())
       loginFinam();
     return io.call("https://api.finam.ru/v1/" + path, token, body);
   }
@@ -1003,9 +1001,12 @@ public class Classifier10 {
     Map<String, Object> data =
         iss("engines/stock/markets/shares/boards/TQBR/securities/SBER.json?iss.meta=off");
     Map<String, Object> v = table(data, "marketdata").get(0);
-    require(
-        "T".equals(v.get("TRADINGSTATUS")) && str(v.get("SYSTIME")).startsWith(str(today)),
-        "Market closed");
+    boolean open = "T".equals(v.get("TRADINGSTATUS")) && str(v.get("SYSTIME")).startsWith(str(today));
+    if (!open) {
+      String msg = "MOEX ISS · SBER/TQBR, статус " + v.get("TRADINGSTATUS") + ", время " + v.get("SYSTIME");
+      require(args.contains("--preview"), "Нет подтверждения открытых торгов. " + msg);
+      System.out.println("  [WARN] Справочный расчёт вне подтверждённой сессии. " + msg);
+    }
     LocalDate prev = LocalDate.parse(str(table(data, "securities").get(0).get("PREVDATE")));
     require(prev.isBefore(today) && prev.isAfter(today.minusDays(15)), "Bad session date");
     return prev;
@@ -1248,7 +1249,7 @@ public class Classifier10 {
 
   static class Account {
     TreeMap<String, Long> pos = new TreeMap<>();
-    double cash;
+    double cash, cny;
 
     void add(String k, long q) {
       if (q != 0) require(pos.put(k, q) == null, "Duplicate position");
@@ -1300,7 +1301,11 @@ public class Classifier10 {
           require(!found, "Duplicate RUB");
           cash += amount(v);
           found = true;
-        } else require(amount(v) == 0, "Non-RUB balance");
+        } else if (!tb() && "CNY".equalsIgnoreCase(str(map(v).get("currency_code")))) {
+          cny += amount(v);
+          require(cny >= 0 && Double.isFinite(cny), "Недопустимый остаток CNY");
+        } else require(amount(v) == 0, "На счёте есть остаток в " +
+            map(v).get(tb() ? "currency" : "currency_code") + ". Поддерживаются рубли и расчёты TQOY у Финама");
       }
       if (!tb()
           && p.get("portfolio_mc") != null
@@ -1317,7 +1322,7 @@ public class Classifier10 {
   static class Asset {
     String key, s, board, isin, type;
     long lot;
-    boolean future, bond;
+    boolean future, bond, yuanBond;
 
     Asset(String id) throws Exception {
       key = id;
@@ -1353,13 +1358,15 @@ public class Classifier10 {
         board = str(a.get("board"));
         lot = count(params.get("trade_lot_size"));
         future = Set.of("RFUD", "FUT").contains(board) && key.endsWith("@RTSX");
-        bond = Set.of("TQOB", "TQCB", "TQIR").contains(board);
+        bond = Set.of("TQOB", "TQCB", "TQIR", "TQRD", "TQOY").contains(board);
+        yuanBond = "TQOY".equals(board);
+        if (bond) require("BONDS".equals(type), "Тип инструмента не соответствует облигации " + key);
         require(
             future && lot == 1
                 || key.endsWith("@MISX")
-                    && "RUB".equalsIgnoreCase(str(a.get("quote_currency")))
+                    && (yuanBond ? "CNY" : "RUB").equalsIgnoreCase(str(a.get("quote_currency")))
                     && (bond || Set.of("TQBR", "TQTF").contains(board)),
-            "Unsupported Finam instrument");
+            "Финам не поддерживается для " + key + " · " + board + " · " + a.get("quote_currency"));
       }
       s = str(a.get("ticker"));
       isin = String.valueOf(a.get("isin"));
@@ -1385,14 +1392,16 @@ public class Classifier10 {
         Map<String, Object> b =
             map(f("instruments/" + encode(key) + "/quotes/latest", null).get("quote"));
         require(key.equals(b.get("symbol")), "Quote mismatch");
+        require(b.get("bid") != null && b.get("ask") != null && b.get("timestamp") != null,
+            "Неполная котировка " + s);
         bid = amount(b.get("bid"));
         ask = amount(b.get("ask"));
         stamp = str(b.get("timestamp"));
       }
       long age = Duration.between(Instant.parse(stamp), Instant.now()).getSeconds();
-      require(
-          age >= -3 && age <= 45 && bid > 0 && ask >= bid && ask / bid <= 1.005,
-          "Stale or wide quote " + s);
+      require(age >= -3 && age <= 45, s + " · возраст котировки " + age + " с, допустимо до 45 с");
+      require(bid > 0 && ask >= bid, s + " · нет корректной пары bid/ask");
+      require(ask / bid <= 1.005, s + " · спред выше 0,5%, bid=" + bid + ", ask=" + ask);
       return new double[] {bid, ask};
     }
 
@@ -1407,11 +1416,13 @@ public class Classifier10 {
       require(maxLots >= 0, "Invalid market buy limit " + s);
       long allowed = min(units / lot, maxLots) * lot;
       if (allowed < units)
-        System.out.println("Own-money market limit " + s + ": " + units + " -> " + allowed + " units");
+        System.out.printf("  [WARN] %s: лимит покупки на собственные средства %d из %d шт.%n", s, allowed, units);
       return allowed;
     }
 
     String send(long q, String client) throws Exception {
+      require(args.contains("--run") && !args.contains("--preview"), "Отправка заявок отключена");
+      require(!bond || q < 0, "Покупка облигаций не предусмотрена");
       require(q != 0 && q % lot == 0, "Invalid size");
       if (tb())
         return str(
@@ -1615,16 +1626,22 @@ public class Classifier10 {
       if (!expected.equals(actual.pos)) continue;
       // Equity and ETF balances can update before the cash leg. Futures use margin.
       if (result.units > 0 && p.containsKey("cashBefore") && !yes(p.get("future"))) {
-        double before = n(p.get("cashBefore"));
-        if (q > 0 ? actual.cash >= before : actual.cash <= before) continue;
+        if (p.containsKey("cnyBefore")) {
+          if (actual.cny <= n(p.get("cnyBefore"))) continue;
+          p.put("cnyAfter", actual.cny);
+        } else {
+          double before = n(p.get("cashBefore"));
+          if (q > 0 ? actual.cash >= before : actual.cash <= before) continue;
+        }
       }
       p.put("filled", result.units);
       p.put("cashAfter", actual.cash);
       p.put("status", result.status);
       p.put("confirmedAt", Instant.now());
       save("order-" + client + ".json", p);
-      System.out.println("Confirmed " + p.get("ticker") + " " + result.units + "/"
-          + abs(q) + " units, " + result.status);
+      System.out.printf("  [%s] %s: исполнено %d из %d, статус %s, позиции сверены%n",
+          result.rejected ? "ERROR" : result.units < abs(q) ? "WARN" : "OK",
+          p.get("ticker"), result.units, abs(q), result.status);
       require(!result.rejected, "Broker rejected order. Check order log before restarting.");
       if (result.units > 0 && q > 0 && p.containsKey("cashFloor"))
         require(actual.cash >= n(p.get("cashFloor")),
@@ -1636,7 +1653,8 @@ public class Classifier10 {
   }
 
   static void guard() {
-    require(!Files.exists(file("STOP")) && io.tradingWindow(), "STOP or outside trading hours");
+    require(!Files.exists(file("STOP")), "Обнаружен файл STOP в рабочем каталоге");
+    require(today.equals(LocalDate.now(MSK)), "Сменилась московская дата. Нужен свежий расчёт");
   }
 
   static class Order {
@@ -1696,9 +1714,9 @@ public class Classifier10 {
           long target = want.getOrDefault(key, 0L);
           long adjusted = held + max(-limit, min(limit, target - held));
           if (adjusted != target)
-            System.out.println("Turnover cap " + x.s + ": " + target + " -> " + adjusted + " units");
+            System.out.printf("  [WARN] %s: ограничение по обороту, %d вместо %d шт.%n", x.s, adjusted, target);
           want.put(key, adjusted);
-          System.out.println("Target " + x.s + ": " + held + " -> " + adjusted + " units");
+          System.out.printf("    %s: %d -> %d шт.%n", x.s, held, adjusted);
         }
         ready = true;
       }
@@ -1738,14 +1756,14 @@ public class Classifier10 {
         long missing = want.getOrDefault(x.key, 0L) - held;
         if (missing > 0) {
           unfunded.put(x.s, missing);
-          System.out.println("Cash constraint " + x.s + ": short " + missing / x.lot + " lots");
+          System.out.printf("  [SKIP] %s: недостаточно средств на %d лот(ов)%n", x.s, missing / x.lot);
           want.put(x.key, held);
         }
       }
       long units = (long) (max(0, a.cash - floor) / fund.quote()[1] / (1 + CASH_BUFFER) / fund.lot) * fund.lot;
       if (units > 0) {
         units = fund.cashBuySize(units);
-        if (units == 0) System.out.println("No market lot available for parking. Leaving RUB in cash.");
+        if (units == 0) System.out.println("  [WARN] Нет доступных лотов фонда, остаток в рублях");
       }
       return units == 0 ? null : new Order(fund, units, "park");
     }
@@ -1765,17 +1783,19 @@ public class Classifier10 {
                   key + ".accountId", System.getenv(tb() ? "TCS_ACCOUNT_ID" : "FINAM_ACCOUNT_ID")));
       require(account != null && account.matches("[A-Za-z0-9_-]{1,60}"), "Set account");
       base = "accounts/" + account;
+      System.out.println("  [1/4] Авторизация в " + (tb() ? "T-Invest" : "Finam") + "...");
       if (run) limits = new TradingLimits(broker + ":" + account);
       if (tb()) token = env("TCS_API_KEY");
       else loginFinam();
     }
     require(collect || old != null, "Missing annual model. Run --collect then --retrain.");
+    if (!collect) System.out.println("  [2/4] Загрузка данных и ранжирование акций...");
     LocalDate prev = session();
     loadHistory();
     List<Row> rows = collect(prev);
     trimHistory();
     if (collect) {
-      System.out.println("Collected " + prev + " for " + today);
+      System.out.printf("  [OK] Загружены данные за %s для расчёта на %s%n", prev, today);
       return;
     }
     require(
@@ -1794,7 +1814,7 @@ public class Classifier10 {
       require(unique.add(x.key), "Duplicate asset");
       top.add(x);
     }
-    System.out.println("Execution: MARKET. Quotes are indicative. Fill prices can differ.");
+    System.out.println("  [3/4] Получение позиций и проверка инструментов...");
     rebalance(top, fund, up, limits);
   }
 
@@ -1806,19 +1826,44 @@ public class Classifier10 {
     floor = n(System.getenv().getOrDefault("CASH_FLOOR", "0"));
     require(floor >= 0 && Double.isFinite(floor), "Invalid CASH_FLOOR");
     Account a = new Account();
-    System.out.println("Leaders " + top.stream().map(x -> x.s).collect(Collectors.toList())
-        + " up=" + up + " reserve=" + fund.s + " " + fund.board + " RUB=" + a.cash);
+    System.out.printf("  Свободные средства: %.2f руб.%n", a.cash);
+    if (a.cny > 0) System.out.printf("  Остаток в юанях: %.2f CNY%n", a.cny);
+    System.out.println("  Лидеры: " + top.stream().map(x -> x.s).collect(Collectors.joining(", ")));
+    System.out.println("  Покупка новых акций: " + (up ? "да" : "нет") + ", фонд: " + fund.s);
+    System.out.println("  Позиций на счёте: " + a.pos.size());
     Set<String> checked = new HashSet<>();
+    int issues = 0, blocked = 0;
+    long bonds = 0;
     for (String k : a.pos.keySet()) {
       Asset x = asset(k);
-      require(a.pos.get(k) % x.lot == 0 && (!x.bond || a.pos.get(k) > 0),
-          "Unsupported position " + x.s);
-      x.quote();
+      long held = a.pos.get(k);
+      require(held % x.lot == 0 && (!x.bond || held > 0),
+          "Недопустимый размер позиции " + x.s);
+      if (x.bond && !tb()) {
+        issues++;
+        bonds += held;
+        if (!run) System.out.printf("  [DRY] SELL %s (%s): %d шт. одной заявкой%n", x.s, x.board, held);
+        if (x.yuanBond) System.out.println("  [WARN] " + x.s + ": расчёты в CNY, без конвертации в рубли");
+      } else System.out.printf("    %s: %d шт.%n", x.s, held);
+      try {
+        x.quote();
+      } catch (IllegalStateException e) {
+        if (run || !x.bond || tb() || !e.getMessage().contains(x.s)) throw e;
+        System.out.println("  [WARN] " + e.getMessage());
+        blocked++;
+      }
       checked.add(k);
-      System.out.println("Position " + x.s + " " + a.pos.get(k));
     }
+    if (issues > 0) System.out.printf("  К продаже: %d выпусков, %d облигаций. Не прошли проверку котировок: %d%n",
+        issues, bonds, blocked);
     if (checked.add(fund.key)) fund.quote();
     if (up) for (Asset x : top) if (checked.add(x.key)) x.quote();
+    System.out.println(run ? "  [4/4] Ребалансировка рыночными заявками..." : "  [4/4] Предварительный расчёт...");
+    if (blocked > 0) {
+      System.out.println("  [WARN] Ребалансировка заблокирована до прохождения проверки котировок");
+      System.out.println("  [DRY] Заявок не выставлено");
+      return;
+    }
     Plan plan = new Plan();
     int sent = 0, misses = 0, cashChanges = 0;
     long started = System.nanoTime();
@@ -1829,13 +1874,13 @@ public class Classifier10 {
       require(misses < 3, "Stopped after three unfilled orders");
       Order o = plan.next(a, top, fund, up);
       if (!run) {
-        if (o == null) System.out.println("No orders needed.");
+        if (o == null) System.out.println("  [OK] Ребалансировка не требуется");
         else {
-          System.out.println("First order: MARKET " + o.why + " " + o.m.s + " change=" + o.q
-              + " units before order limits.");
-          if (!plan.ready) System.out.println("Targets will be sized after closing non-strategy positions.");
+          System.out.printf("  [DRY] Первое действие до учёта лимитов: %s %s, %d шт.%n",
+              o.q > 0 ? "BUY" : "SELL", o.m.s, abs(o.q));
+          if (!plan.ready) System.out.println("  Объём покупок будет рассчитан после закрытия позиций");
         }
-        System.out.println("Preview only. No orders sent.");
+        System.out.println("  [DRY] Заявок не выставлено");
         return;
       }
       if (o == null) {
@@ -1851,14 +1896,23 @@ public class Classifier10 {
         if (end.pos.containsKey(fund.key)) expected.put(fund.key, end.pos.get(fund.key));
         require(expected.equals(end.pos), "Incomplete target portfolio");
         require(end.cash >= floor, "Insufficient cash for CASH_FLOOR");
-        System.out.println((plan.unfunded.isEmpty() ? "Complete." : "Complete with cash constraints.")
-            + " Confirmed market orders this run: " + sent
-            + ", positions: " + end.pos.size() + ", unfunded units: " + json(plan.unfunded));
+        System.out.println("\n================================================================");
+        System.out.println("  ИТОГО РЕБАЛАНСИРОВКИ");
+        System.out.println("================================================================");
+        System.out.println("  Заявок проверено: " + sent);
+        System.out.println("  Позиций в портфеле: " + end.pos.size());
+        System.out.printf("  Остаток: %.2f руб.%n", end.cash);
+        if (end.cny > 0) System.out.printf("  Остаток: %.2f CNY%n", end.cny);
+        if (!plan.unfunded.isEmpty()) System.out.println("  [WARN] Не хватило средств, шт.: " + plan.unfunded);
+        System.out.println("\n  Готово.");
         return;
       }
       Map<String, Object> order = submit(a, o, fund, limits);
       sent++;
       a = reconcile(a, order);
+      if (!tb() && o.m.bond)
+        require(count(order.get("filled")) == abs(o.q),
+            o.m.s + ": выпуск продан не полностью. Повторная заявка в этом запуске не выставляется");
       misses = count(order.get("filled")) == 0 ? misses + 1 : 0;
     }
   }
@@ -1870,7 +1924,9 @@ public class Classifier10 {
     Account check = new Account();
     require(a.pos.equals(check.pos) && (x.future || check.cash >= a.cash), "Account changed");
     double px = x.quote()[o.q > 0 ? 1 : 0];
-    long bound = x.future ? limits.contracts : x.bond ? x.lot : (long) (limits.limit / px / x.lot) * x.lot;
+    long bound = x.future ? limits.contracts : x.bond ? (tb() ? x.lot : a.pos.get(x.key))
+        : (long) (limits.limit / px / x.lot) * x.lot;
+    if (x.bond) require("close".equals(o.why) && o.q < 0, "Разрешено только закрытие облигаций");
     if (o.q > 0 && !x.future)
       bound = min(bound, (long) (max(0, a.cash - floor) / px / (1 + CASH_BUFFER) / x.lot) * x.lot);
     long q = Long.signum(o.q) * min(abs(o.q), bound);
@@ -1907,18 +1963,19 @@ public class Classifier10 {
             "time",
             Instant.now());
     if (q > 0 && !x.future) p.put("cashFloor", floor);
-    System.out.println("Submitting MARKET " + x.s + " " + q + " client=" + client);
+    if (x.yuanBond) p.put("cnyBefore", check.cny);
+    System.out.printf("  [%s] %s: %d шт., рыночная заявка, котировка %s, ID запроса %s%n",
+        q > 0 ? "BUY" : "SELL", x.s, abs(q), px, tb() ? client : client.substring(0,20));
     String id;
     try {
       id = x.send(q, client);
     } catch (IOException | RuntimeException e) {
-      System.err.println("Submission result unknown for " + client + " (" + e.getClass().getSimpleName()
-          + "). Checking by client ID only.");
+      System.out.println("  [WARN] Нет подтверждения отправки (" + e.getClass().getSimpleName()
+          + "). Проверка по ID запроса...");
       return p;
     }
     if (id != null && !id.isBlank()) p.put("id", id);
-    System.out.println(
-        "MARKET " + o.why + " " + x.s + " " + q + " reference=" + px + ". Awaiting confirmation.");
+    if (p.containsKey("id")) System.out.println("  [" + (tb() ? "T-Invest" : "Finam") + "] OrderId: " + id);
     return p;
   }
 
@@ -2035,8 +2092,8 @@ public class Classifier10 {
       if (!args.contains("--run")
           || !Files.exists(file("notice.json"))
           || !str(today).equals(read("notice.json").get("date"))) {
-        System.err.println(
-            "WARNING "
+        System.out.println(
+            "  [WARN] "
                 + (old == null
                     ? "Нет активной модели."
                     : "Создана " + old.data.get("created_at") + ", данные по " + old.through + ".")
@@ -2047,7 +2104,7 @@ public class Classifier10 {
       }
     }
     if (args.contains("--status") || args.isEmpty()) {
-      System.out.println("Execution for new orders: MARKET (no limit price)");
+      System.out.println("  Тип заявок: рыночные");
       System.out.println(
           old == null
               ? "No current model"
@@ -2065,6 +2122,8 @@ public class Classifier10 {
   public static void main(String[] argv) {
     try {
       args = Arrays.asList(argv);
+      System.out.println("=== Ребалансировка портфеля (Classifier10) ===");
+      if (args.contains("--preview")) System.out.println("  *** DRY RUN — реальные ордера НЕ размещаются ***");
       if (args.equals(List.of("--check-ssl"))) {
         checkSSL();
         return;
@@ -2087,8 +2146,8 @@ public class Classifier10 {
         run();
       }
     } catch (Exception e) {
-      System.err.println(
-          "STOP "
+      System.out.println(
+          "  [ERROR] "
               + (e instanceof IllegalStateException
                   ? e.getMessage()
                   : e.getClass().getSimpleName()));
