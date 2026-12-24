@@ -23,7 +23,7 @@ import javax.net.ssl.*;
  * Classifier10.java --self-test. --retrain recalibrates existing leaves and tests the actual saved
  * candidate on 13 held-out weeks. --status, --self-test, --retrain, --activate HASH and --keep HASH
  * never contact brokers. --collect updates observations. --preview reads a portfolio. --init CODE
- * records permission for a complete migration. Only --run submits orders (one IOC per invocation).
+ * records permission for a complete migration. Only --run submits orders (sequential IOC orders).
  * All seed data are embedded below. Do not copy a live state directory to another runner.
  */
 @SuppressWarnings("unchecked")
@@ -214,12 +214,15 @@ public class Classifier10 {
 
   static void save(String name, Object o) throws Exception {
     Path tmp = Files.createTempFile(home, "write", ".tmp");
-    try (FileOutputStream f = new FileOutputStream(tmp.toFile())) {
-      f.write(json(o).getBytes(UTF_8));
-      f.getFD().sync();
+    try {
+      try (FileOutputStream f = new FileOutputStream(tmp.toFile())) {
+        f.write(json(o).getBytes(UTF_8));
+        f.getFD().sync();
+      }
+      Files.move(tmp, file(name), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+    } finally {
+      Files.deleteIfExists(tmp);
     }
-    Files.move(
-        tmp, file(name), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
     if (File.separatorChar == '/')
       try (FileChannel dir = FileChannel.open(home, StandardOpenOption.READ)) {
         dir.force(true);
@@ -315,6 +318,7 @@ public class Classifier10 {
   }
 
   static void loadHistory() throws Exception {
+    boolean training = args.contains("--retrain") || args.contains("--self-test");
     for (String l : unpack(LOTS).split("\n")) {
       String[] a = l.split(",");
       lots.put(a[0], (int) n(a[1]));
@@ -329,20 +333,30 @@ public class Classifier10 {
       for (int j = 1; j < a.length; j++) if (!a[j].isEmpty()) row.put(keys[j], n(a[j]));
       hist.put(LocalDate.parse(a[0]), row);
     }
-    for (String l : unpack(SAMPLES).split("\n")) {
-      String[] a = l.split(",", -1);
-      Row r = new Row(a[2], LocalDate.parse(a[0]), LocalDate.parse(a[1]));
-      for (int j = 0; j < r.x.length; j++) if (!a[j + 3].isEmpty()) r.x[j] = (float) n(a[j + 3]);
-      weeks.computeIfAbsent(r.day, k -> new ArrayList<>()).add(r);
+    if (training) {
+      for (String l : unpack(SAMPLES).split("\n")) {
+        String[] a = l.split(",", -1);
+        Row r = new Row(a[2], LocalDate.parse(a[0]), LocalDate.parse(a[1]));
+        for (int j = 0; j < r.x.length; j++) if (!a[j + 3].isEmpty()) r.x[j] = (float) n(a[j + 3]);
+        weeks.computeIfAbsent(r.day, k -> new ArrayList<>()).add(r);
+      }
     }
     if (args.contains("--self-test")) return;
     try (DirectoryStream<Path> files = Files.newDirectoryStream(home, "day-*.json")) {
       for (Path path : files) {
+        LocalDate day = LocalDate.parse(path.getFileName().toString().substring(4, 14));
+        if (!training && hist.size() >= 340 && day.isBefore(hist.firstKey())) continue;
         Map<String, Object> data = parse(Files.readString(path));
         Map<String, Double> row = new HashMap<>();
         map(data.get("prices")).forEach((k, v) -> row.put(k, n(v)));
-        hist.put(LocalDate.parse(str(data.get("date"))), row);
+        require(day.toString().equals(data.get("date")), "Invalid day snapshot");
+        hist.put(day, row);
+        if (!training) trimHistory();
       }
+    }
+    if (!training) {
+      trimHistory();
+      return;
     }
     try (DirectoryStream<Path> files = Files.newDirectoryStream(home, "week-*.json")) {
       for (Path path : files) {
@@ -350,6 +364,10 @@ public class Classifier10 {
         weeks.put(rows.get(0).day, rows);
       }
     }
+  }
+
+  static void trimHistory() {
+    while (hist.size() > 340) hist.pollFirstEntry();
   }
 
   static List<Row> decode(Map<String, Object> data) {
@@ -799,7 +817,15 @@ public class Classifier10 {
     require(failures == 0, "TLS checks failed: " + failures);
   }
 
+  static long nextBrokerRequest;
+
   static Map<String, Object> request(String url, String key, Object body) throws Exception {
+    // Pace the single-threaded execution loop. Never automatically repeat a POST.
+    if (args.contains("--run") && !url.startsWith("https://iss.moex.com/")) {
+      long remaining = nextBrokerRequest - System.nanoTime();
+      if (nextBrokerRequest != 0 && remaining > 0) Thread.sleep(remaining / 1_000_000 + 1);
+      nextBrokerRequest = System.nanoTime() + 350_000_000L;
+    }
     HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(30));
     if (key != null) b.header("Authorization", "Bearer " + key);
     if (body != null)
@@ -822,9 +848,29 @@ public class Classifier10 {
 
   static String tkey;
 
+  // The offline execution tests supply an in-memory broker and a fixed trading session.
+  static class BrokerIO {
+    Map<String, Object> call(String url, String key, Object body) throws Exception {
+      return request(url, key, body);
+    }
+
+    void pause(long millis) throws InterruptedException {
+      Thread.sleep(millis);
+    }
+
+    boolean tradingWindow() {
+      ZonedDateTime z = ZonedDateTime.now(MSK);
+      int time = z.getHour() * 100 + z.getMinute();
+      return z.toLocalDate().equals(today) && today.getDayOfWeek().getValue() < 6
+          && time >= 1010 && time <= 1730;
+    }
+  }
+
+  static BrokerIO io = new BrokerIO();
+
   static Map<String, Object> t(String service, String method, Object... params) throws Exception {
     String key = service.equals("Instruments") && tkey != null ? tkey : token;
-    return request(
+    return io.call(
         "https://invest-public-api.tbank.ru/rest/tinkoff.public.invest.api.contract.v1."
             + service
             + "Service/"
@@ -833,8 +879,18 @@ public class Classifier10 {
         obj(params));
   }
 
+  static long finamSessionStart;
+
+  static void loginFinam() throws Exception {
+    token = str(io.call("https://api.finam.ru/v1/sessions", null,
+        obj("secret", env("FINAM_API_KEY"))).get("token"));
+    finamSessionStart = System.nanoTime();
+  }
+
   static Map<String, Object> f(String path, Object body) throws Exception {
-    return request("https://api.finam.ru/v1/" + path, token, body);
+    if (args.contains("--run") && System.nanoTime() - finamSessionStart >= Duration.ofMinutes(12).toNanos())
+      loginFinam();
+    return io.call("https://api.finam.ru/v1/" + path, token, body);
   }
 
   // Read-only probe. No portfolio state, market-hours gate, orders or account details in logs.
@@ -863,8 +919,7 @@ public class Classifier10 {
       list(positions.get("money"));
     } else {
       base = "accounts/" + account;
-      token = str(request("https://api.finam.ru/v1/sessions", null,
-          obj("secret", env("FINAM_API_KEY"))).get("token"));
+      loginFinam();
       Map<String, Object> positions = f(base, null);
       require(account.equals(positions.get("account_id")), "Account mismatch");
       list(positions.get("positions"));
@@ -1443,12 +1498,24 @@ public class Classifier10 {
     return a;
   }
 
-  static void reconcile(Map<String, Object> state) throws Exception {
-    if (state.get("pending") == null) return;
-    Map<String, Object> p = map(state.get("pending"));
+  static class Fill {
+    final long units;
+    final String status;
+    final boolean rejected;
+
+    Fill(long units, String status) {
+      this.units = units;
+      this.status = status;
+      rejected = status.contains("REJECTED") || status.contains("DENIED");
+    }
+  }
+
+  // Null means that no terminal result is available yet. Never infer a fill from a timeout.
+  static Fill orderResult(Map<String, Object> p) throws Exception {
     String key = str(p.get("key")), client = str(p.get("client"));
     String id = (String) p.get("id");
     long q = count(p.get("q")), lot = count(p.get("lot")), filled;
+    String status;
     if (tb()) {
       Map<String, Object> b =
           t(
@@ -1462,16 +1529,15 @@ public class Classifier10 {
               id == null ? "ORDER_ID_TYPE_REQUEST" : "ORDER_ID_TYPE_EXCHANGE");
       require(
           key.equals(b.get("instrumentUid"))
+              && (id == null || b.get("orderId") == null || id.equals(b.get("orderId")))
+              && (b.get("orderRequestId") == null || str(b.get("orderRequestId")).isBlank()
+                  || client.equals(b.get("orderRequestId")))
               && (q > 0 ? "ORDER_DIRECTION_BUY" : "ORDER_DIRECTION_SELL").equals(b.get("direction"))
               && count(b.get("lotsRequested")) * lot == abs(q),
           "Order mismatch");
-      require(
-          Set.of(
-                  "EXECUTION_REPORT_STATUS_FILL",
-                  "EXECUTION_REPORT_STATUS_CANCELLED",
-                  "EXECUTION_REPORT_STATUS_REJECTED")
-              .contains(b.get("executionReportStatus")),
-          "Order pending");
+      status = str(b.get("executionReportStatus"));
+      if (!Set.of("EXECUTION_REPORT_STATUS_FILL", "EXECUTION_REPORT_STATUS_CANCELLED",
+          "EXECUTION_REPORT_STATUS_REJECTED").contains(status)) return null;
       filled = count(b.get("lotsExecuted")) * lot;
     } else {
       Map<String, Object> b = null;
@@ -1486,27 +1552,77 @@ public class Classifier10 {
             b = map(v);
           }
         }
-      require(b != null && terminal.contains(b.get("status")), "Order unresolved. No retry.");
+      if (b == null || !terminal.contains(b.get("status"))) return null;
+      status = str(b.get("status"));
       Map<String, Object> o = map(b.get("order"));
       require(
           account.equals(o.get("account_id"))
               && key.equals(o.get("symbol"))
+              && (o.get("client_order_id") == null || str(o.get("client_order_id")).isBlank()
+                  || client.substring(0, 20).equals(o.get("client_order_id")))
               && qty(o.get("quantity")) == abs(q)
               && (q > 0 ? "SIDE_BUY" : "SIDE_SELL").equals(o.get("side")),
           "Order mismatch");
       filled = qty(b.get("executed_quantity"));
     }
     require(filled >= 0 && filled <= abs(q) && filled % lot == 0, "Bad fill");
-    Map<String, Object> pos = map(state.get("positions"));
-    long now = count(pos.getOrDefault(key, 0)) + Long.signum(q) * filled;
-    if (now == 0) pos.remove(key);
-    else pos.put(key, now);
-    require(matches(pos, new Account().pos), "Waiting for execution settlement");
-    state.put("pending", null);
-    state.put("misses", filled == 0 ? count(state.get("misses")) + 1 : 0);
-    p.put("filled", filled);
-    save("order-" + client + ".json", p);
-    save("state.json", state);
+    if (status.equals("EXECUTION_REPORT_STATUS_FILL") || status.equals("ORDER_STATUS_FILLED"))
+      require(filled == abs(q), "Inconsistent full fill");
+    return new Fill(filled, status);
+  }
+
+  static boolean delayedRead(IllegalStateException e) {
+    String msg = String.valueOf(e.getMessage());
+    return Set.of("Active orders", "Active Finam order", "Blocked asset",
+        "Options or pending limits").contains(msg)
+        || msg.matches("HTTP (404|429|5[0-9][0-9]) .*");
+  }
+
+  static Account reconcile(Map<String, Object> state) throws Exception {
+    Map<String, Object> p = map(state.get("pending"));
+    String key = str(p.get("key")), client = str(p.get("client"));
+    long q = count(p.get("q"));
+    long started = System.nanoTime();
+    Fill result = null;
+    for (int attempt = 0; attempt < 18; attempt++) {
+      if (System.nanoTime() - started > Duration.ofSeconds(90).toNanos()) break;
+      if (attempt > 0) io.pause(min(5000, attempt * 1000));
+      Account actual;
+      try {
+        if (result == null) result = orderResult(p);
+        if (result == null) continue;
+        actual = new Account();
+      } catch (IllegalStateException e) {
+        if (!delayedRead(e)) throw e;
+        continue;
+      } catch (IOException e) {
+        continue; // Only the read operations above can be retried.
+      }
+      Map<String, Object> expected = new TreeMap<>(map(state.get("positions")));
+      long now = count(expected.getOrDefault(key, 0)) + Long.signum(q) * result.units;
+      if (now == 0) expected.remove(key);
+      else expected.put(key, now);
+      if (!matches(expected, actual.pos)) continue;
+      // Equity and ETF balances can update before the cash leg. Futures use margin.
+      if (result.units > 0 && p.containsKey("cashBefore") && !yes(p.get("future"))) {
+        double before = n(p.get("cashBefore"));
+        if (q > 0 ? actual.cash >= before : actual.cash <= before) continue;
+      }
+      p.put("filled", result.units);
+      p.put("status", result.status);
+      p.put("confirmedAt", Instant.now());
+      save("order-" + client + ".json", p);
+      state.put("positions", expected);
+      state.put("pending", null);
+      state.put("misses", result.units == 0 ? count(state.get("misses")) + 1 : 0);
+      save("state.json", state);
+      System.out.println("Confirmed " + p.get("ticker") + " " + result.units + "/"
+          + abs(q) + " units, " + result.status);
+      require(!result.rejected, "Broker rejected order. Check order log before restarting.");
+      return actual;
+    }
+    throw new IllegalStateException("Unconfirmed order " + client
+        + ". Pending retained; verify broker status. No repeat submission.");
   }
 
   static boolean matches(Map<String, Object> p, Map<String, Long> actual) {
@@ -1515,15 +1631,7 @@ public class Classifier10 {
   }
 
   static void guard() {
-    ZonedDateTime z = ZonedDateTime.now(MSK);
-    int time = z.getHour() * 100 + z.getMinute();
-    require(
-        !Files.exists(file("STOP"))
-            && z.toLocalDate().equals(today)
-            && today.getDayOfWeek().getValue() < 6
-            && time >= 1010
-            && time <= 1730,
-        "STOP or outside trading hours");
+    require(!Files.exists(file("STOP")) && io.tradingWindow(), "STOP or outside trading hours");
   }
 
   static class Order {
@@ -1554,12 +1662,14 @@ public class Classifier10 {
     }
     require(a.cash >= 0, "Negative free cash");
     if (st.get("plan") == null || !str(today).equals(st.get("planDate"))) {
-      double budget = a.cash;
+      st.remove("unfunded");
+      double budget = a.cash - floor;
       for (String k : a.pos.keySet()) {
         Asset x = asset(k);
         require(!x.future && !x.bond && a.pos.get(k) > 0, "Unexpected holding");
         budget += a.pos.get(k) * x.quote()[0];
       }
+      require(Double.isFinite(budget) && budget >= 0, "CASH_FLOOR exceeds portfolio value");
       Map<String, Object> want = obj();
       for (Asset x : top)
         if (up || a.pos.containsKey(x.key)) {
@@ -1573,8 +1683,14 @@ public class Classifier10 {
       for (String key : keys) {
         Asset x = asset(key);
         lots.put(x.s, Math.toIntExact(x.lot));
+        require(at(hist.lastEntry().getValue(), "price_" + x.s) > 0,
+            "Missing previous close for " + x.s);
         long limit = cap(x.s, today), held = a.pos.getOrDefault(key, 0L);
-        want.put(key, min(held + limit, max(held - limit, count(want.getOrDefault(key, 0)))));
+        long target = count(want.getOrDefault(key, 0));
+        long adjusted = held + max(-limit, min(limit, target - held));
+        if (adjusted != target)
+          System.out.println("Turnover cap " + x.s + ": " + target + " -> " + adjusted + " units");
+        want.put(key, adjusted);
       }
       st.put("plan", want);
       st.put("planDate", str(today));
@@ -1600,7 +1716,18 @@ public class Classifier10 {
       return new Order(fund, -min(release, a.pos.get(fund.key)), "unpark");
     }
     if (buy != null) return buy;
-    for (Asset x : top) want.put(x.key, a.pos.getOrDefault(x.key, 0L));
+    // At this point no further stock lot fits the remaining cash. Record the
+    // difference explicitly and freeze it so we cannot churn the reserve fund.
+    for (Asset x : top) {
+      long held = a.pos.getOrDefault(x.key, 0L);
+      long missing = count(want.getOrDefault(x.key, 0)) - held;
+      if (missing > 0) {
+        require(!a.pos.containsKey(fund.key), "Reserve not released");
+        map(st.computeIfAbsent("unfunded", k -> obj())).put(x.s, missing);
+        System.out.println("Cash constraint " + x.s + ": short " + missing / x.lot + " lots");
+        want.put(x.key, held);
+      }
+    }
     long units = (long) (max(0, a.cash - floor) / fund.quote()[1] / 1.002 / fund.lot) * fund.lot;
     return units == 0 ? null : new Order(fund, units, "park");
   }
@@ -1637,21 +1764,15 @@ public class Classifier10 {
         }
       }
       if (init) require(st == null, "Already initialized");
-      token =
-          tb()
-              ? env("TCS_API_KEY")
-              : str(
-                  request(
-                          "https://api.finam.ru/v1/sessions",
-                          null,
-                          obj("secret", env("FINAM_API_KEY")))
-                      .get("token"));
-      if (run) reconcile(st);
+      if (tb()) token = env("TCS_API_KEY");
+      else loginFinam();
+      if (run && st.get("pending") != null) reconcile(st);
     }
     require(collect || old != null, "Missing annual model. Run --collect then --retrain.");
     LocalDate prev = session();
     loadHistory();
     List<Row> rows = collect(prev);
+    trimHistory();
     if (collect) {
       System.out.println("Collected " + prev + " for " + today);
       return;
@@ -1686,6 +1807,7 @@ public class Classifier10 {
     if (!run || yes(st.get("migration"))) {
       fund.quote();
       if (up) for (Asset x : top) x.quote();
+      if (run) for (String k : a.pos.keySet()) asset(k).quote();
     }
     if (!run) {
       String code =
@@ -1716,27 +1838,64 @@ public class Classifier10 {
                 + code);
       return;
     }
-    require(matches(map(st.get("positions")), a.pos), "External change in portfolio");
+    executePlan(st, a, top, fund, up, limits);
+  }
+
+  static void executePlan(Map<String, Object> st, Account a, List<Asset> top, Asset fund,
+      boolean up, TradingLimits limits) throws Exception {
+    require(st.get("pending") == null, "Reconcile pending order first");
     if (!str(today).equals(st.get("session"))) {
       st.put("session", today.toString());
       st.put("misses", 0);
     }
-    require(count(st.get("misses")) < 3, "Paused after three unfilled orders");
-    double limit = limits.limit;
-    long contracts = limits.contracts;
     floor = n(System.getenv().getOrDefault("CASH_FLOOR", "0"));
     require(floor >= 0 && Double.isFinite(floor), "Invalid CASH_FLOOR");
-    Order o = plan(st, a, top, fund, up);
-    if (o == null) {
-      st.put("done", week(today).toString());
-      st.remove("plan");
-      save("state.json", st);
-      System.out.println("Complete");
-      return;
+    int sent = 0, cashChanges = 0;
+    long started = System.nanoTime();
+    while (true) {
+      guard();
+      require(System.nanoTime() - started < Duration.ofMinutes(60).toNanos(),
+          "Execution time limit. Resume with --run");
+      require(matches(map(st.get("positions")), a.pos), "External change in portfolio");
+      require(count(st.get("misses")) < 3, "Paused after three unfilled orders");
+      Order o = plan(st, a, top, fund, up);
+      if (o == null) {
+        Account end = new Account();
+        require(st.get("pending") == null && !yes(st.get("migration"))
+            && end.pos.equals(a.pos), "Portfolio changed before final check");
+        if (Double.compare(end.cash, a.cash) != 0) {
+          require(++cashChanges <= 3, "Cash unstable during final check. Inspect account before resuming");
+          a = end;
+          continue;
+        }
+        Map<String, Object> expected = new TreeMap<>(map(st.get("plan")));
+        expected.values().removeIf(v -> count(v) == 0);
+        if (end.pos.containsKey(fund.key)) expected.put(fund.key, end.pos.get(fund.key));
+        require(matches(expected, end.pos), "Incomplete target portfolio");
+        require(end.cash >= floor, "Insufficient cash for CASH_FLOOR");
+        guard();
+        st.put("done", week(today).toString());
+        st.remove("plan");
+        save("state.json", st);
+        System.out.println((st.containsKey("unfunded") ? "Complete with cash constraints." : "Complete.")
+            + " Confirmed IOC orders this run: " + sent
+            + ", positions: " + end.pos.size()
+            + ", unfunded units: " + json(st.getOrDefault("unfunded", obj())));
+        return;
+      }
+      submit(st, a, o, fund, limits);
+      sent++;
+      a = reconcile(st);
     }
+  }
+
+  static void submit(Map<String, Object> st, Account a, Order o, Asset fund, TradingLimits limits)
+      throws Exception {
     Asset x = o.m;
+    Account check = new Account();
+    require(a.pos.equals(check.pos) && (x.future || check.cash >= a.cash), "Account changed");
     double px = x.quote()[o.q > 0 ? 1 : 0];
-    long bound = x.future ? contracts : x.bond ? x.lot : (long) (limit / px / x.lot) * x.lot;
+    long bound = x.future ? limits.contracts : x.bond ? x.lot : (long) (limits.limit / px / x.lot) * x.lot;
     if (o.q > 0 && !x.future)
       bound = min(bound, (long) (max(0, a.cash - floor) / px / 1.002 / x.lot) * x.lot);
     long q = Long.signum(o.q) * min(abs(o.q), bound);
@@ -1746,9 +1905,6 @@ public class Classifier10 {
     if (o.why.equals("close")) require(o.q == -a.pos.get(x.key), "Unsafe close");
     else if (!x.key.equals(fund.key))
       require(abs(px / at(hist.lastEntry().getValue(), "price_" + x.s) - 1) < .15, "Price gap");
-    Account check = new Account();
-    require(a.pos.equals(check.pos) && (x.future || check.cash >= a.cash), "Account changed");
-    require(px == x.quote()[q > 0 ? 1 : 0], "Quote changed");
     guard();
     String client = UUID.randomUUID().toString();
     Map<String, Object> p =
@@ -1765,14 +1921,28 @@ public class Classifier10 {
             q,
             "price",
             px,
+            "cashBefore",
+            check.cash,
+            "future",
+            x.future,
             "reason",
             o.why,
             "time",
             Instant.now());
     st.put("pending", p);
     save("state.json", st);
-    p.put("id", x.send(q, px, client));
-    save("state.json", st);
+    String id;
+    try {
+      id = x.send(q, px, client);
+    } catch (IOException | RuntimeException e) {
+      System.err.println("Submission result unknown for " + client + " (" + e.getClass().getSimpleName()
+          + "). Checking by client ID only.");
+      return;
+    }
+    if (id != null && !id.isBlank()) {
+      p.put("id", id);
+      save("state.json", st);
+    }
     System.out.println(
         "IOC " + o.why + " " + x.s + " " + q + " @ " + px + ". Awaiting confirmation.");
   }
@@ -1913,6 +2083,15 @@ public class Classifier10 {
               : "Created " + old.data.get("created_at") + " trained through " + old.through);
       if (Files.exists(file("candidate.json")))
         System.out.println(json(read("candidate.json").get("comparison")));
+      if (Files.exists(file("state.json"))) {
+        Map<String, Object> status = read("state.json");
+        System.out.println("Migration=" + yes(status.get("migration"))
+            + ", plan in progress=" + (status.get("plan") != null)
+            + ", pending=" + (status.get("pending") != null)
+            + ", completed week=" + status.get("done")
+            + ", unfunded units=" + json(status.getOrDefault("unfunded", obj()))
+            + ", consecutive empty fills=" + status.get("misses"));
+      }
       System.out.println(
           "java Classifier10.java --check-ssl | --check-api | --self-test | --status | --retrain | --collect | --preview |"
               + " --init CODE | --run");
