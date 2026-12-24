@@ -31,7 +31,7 @@ public class Classifier10Test extends Classifier10 {
   static class Exchange extends BrokerIO {
     Map<String, Long> book = new TreeMap<>(), previous;
     Map<String, Object> order;
-    int submitted, statusReads, holdingsReads, fill, partialCount;
+    int submitted, statusReads, holdingsReads, fill, partialCount, marketChecks;
     double cash = 98000, oldCash;
     String kind = "", key, id, client;
     boolean awaiting;
@@ -46,11 +46,7 @@ public class Classifier10Test extends Classifier10 {
 
     Map<String, Object> submitOrder(Map<String, Object> body) throws IOException {
       check(!awaiting);
-      try {
-        check(read("state.json").get("pending") != null);
-      } catch (Exception e) {
-        throw new AssertionError(e);
-      }
+      if (!kind.equals("legacy")) check(!Files.exists(file("state.json")));
       order = body;
       submitted++;
       awaiting = true;
@@ -58,16 +54,32 @@ public class Classifier10Test extends Classifier10 {
       key = str(body.get(tb() ? "instrumentId" : "symbol"));
       client = str(body.get(tb() ? "orderId" : "client_order_id"));
       id = "order-" + submitted;
+      check("ORDER_TYPE_MARKET".equals(body.get(tb() ? "orderType" : "type")));
       check(
-          (tb() ? "TIME_IN_FORCE_FILL_AND_KILL" : "TIME_IN_FORCE_IOC")
-              .equals(body.get(tb() ? "timeInForce" : "time_in_force")));
+          !body.containsKey("price")
+              && !body.containsKey("priceType")
+              && !body.containsKey("limit_price"));
+      if (tb()) {
+        check(
+            !body.containsKey("timeInForce")
+                && Boolean.FALSE.equals(body.get("confirmMarginTrade")));
+      } else {
+        check("TIME_IN_FORCE_DAY".equals(body.get("time_in_force")));
+      }
       int requested = (int) (qty(body.get("quantity")) * (tb() ? size(key) : 1));
       boolean buy = str(body.get(tb() ? "direction" : "side")).endsWith("BUY");
       check(requested > 0 && requested % size(key) == 0);
       if (key.startsWith("FUT")) check(requested == 1);
       else check(requested * price(key) <= n(cfg.getProperty("MAX_ORDER_RUB")));
+      if (kind.equals("delta") && key.startsWith("STOCK"))
+        check(buy && key.equals(symbol("STOCK9")) && requested == 10);
+      if (kind.equals("maxlots") && buy && !key.startsWith("FUT"))
+        check(requested <= 2 * size(key));
       if (key.startsWith("STOCK") && buy)
         check(book.keySet().stream().noneMatch(k -> k.startsWith("FUT") || k.startsWith("OLD")));
+      if (kind.equals("mixed")) check(!key.equals(symbol("STOCK0")));
+      if (kind.equals("shortfund") && key.startsWith("STOCK"))
+        check(book.getOrDefault(symbol(park), 0L) >= 0);
       previous = new TreeMap<>(book);
       oldCash = cash;
       fill = requested;
@@ -82,8 +94,12 @@ public class Classifier10Test extends Classifier10 {
         if (!key.startsWith("FUT")) check(held >= 0);
         if (held == 0) book.remove(key);
         else book.put(key, held);
-        if (!key.startsWith("FUT")) cash -= q * price(key);
-        check(cash >= 0);
+        if (!key.startsWith("FUT")) {
+          double cost = kind.equals("slip") && buy ? 1.001 : 1;
+          if (kind.equals("jump") && key.startsWith(park)) cost = 1.02;
+          cash -= q * price(key) * cost;
+        }
+        check(cash >= 0 || kind.equals("jump"));
       }
       if (kind.equals("lost") && submitted == 1) throw new IOException("lost reply");
       return obj(tb() ? "orderId" : "order_id", id);
@@ -95,12 +111,18 @@ public class Classifier10Test extends Classifier10 {
       boolean reject = kind.equals("reject");
       boolean filled = fill == qty(order.get("quantity")) * (tb() ? size(key) : 1);
       String reported = kind.equals("wrong") ? "wrong-id" : client;
+      String type =
+          kind.equals("wrongtype")
+              ? "ORDER_TYPE_LIMIT"
+              : str(order.get(tb() ? "orderType" : "type"));
       if (tb())
         return obj(
             "orderRequestId",
             reported,
             "orderId",
             id,
+            "orderType",
+            type,
             "instrumentUid",
             key,
             "direction",
@@ -108,12 +130,15 @@ public class Classifier10Test extends Classifier10 {
             "lotsRequested",
             order.get("quantity"),
             "lotsExecuted",
-            fill / size(key),
+            kind.equals("wrongfill") ? 0 : fill / size(key),
             "executionReportStatus",
             "EXECUTION_REPORT_STATUS_"
-                + (pending ? "NEW" : reject ? "REJECTED" : filled ? "FILL" : "CANCELLED"));
+                + (pending
+                    ? (kind.equals("partial") ? "PARTIALLYFILL" : "NEW")
+                    : reject ? "REJECTED" : filled ? "FILL" : "CANCELLED"));
       Map<String, Object> original = new LinkedHashMap<>(order);
       original.put("account_id", account);
+      original.put("type", type);
       original.put("client_order_id", reported);
       return obj(
           "order_id",
@@ -121,10 +146,14 @@ public class Classifier10Test extends Classifier10 {
           "order",
           original,
           "executed_quantity",
-          obj("value", fill),
+          obj("value", kind.equals("wrongfill") ? 0 : fill),
           "status",
           "ORDER_STATUS_"
-              + (pending ? "NEW" : reject ? "REJECTED" : filled ? "FILLED" : "CANCELED"));
+              + (pending
+                  ? (kind.equals("partial") ? "PARTIALLY_FILLED" : "NEW")
+                  : reject
+                      ? "REJECTED"
+                      : filled ? (kind.equals("executed") ? "EXECUTED" : "FILLED") : "CANCELED"));
     }
 
     Map<String, Object> portfolio() {
@@ -175,7 +204,24 @@ public class Classifier10Test extends Classifier10 {
                     "ACCOUNT_ACCESS_LEVEL_FULL_ACCESS")));
       if (path.endsWith("/GetPositions") || path.endsWith("/" + base)) return portfolio();
       if (path.endsWith("/GetStopOrders")) return obj("stopOrders", List.of());
+      if (kind.equals("active")
+          && (path.endsWith("/GetOrders") || path.endsWith("/orders") && data == null))
+        return obj("orders", List.of(obj("status", "ORDER_STATUS_NEW")));
       if (path.endsWith("/GetOrders")) return obj("orders", List.of());
+      if (path.endsWith("/GetMaxLots")) {
+        check(tb() && account.equals(b.get("accountId")) && !b.containsKey("price"));
+        String s = str(b.get("instrumentId"));
+        check(!s.startsWith("FUT") && !s.startsWith("OLD"));
+        marketChecks++;
+        if (kind.equals("missinglimit")) return obj("buyLimits", obj());
+        int max =
+            kind.equals("maxlots") ? 2 : kind.equals("zero") && s.startsWith(park) ? 0 : 100000;
+        return obj(
+            "buyLimits",
+            obj("buyMaxMarketLots", str(max)),
+            "buyMarginLimits",
+            obj("buyMaxMarketLots", "900000"));
+      }
       if (path.endsWith("/PostOrder") || path.endsWith("/orders") && data != null)
         return submitOrder(b);
       if (path.endsWith("/GetOrderState")) {
@@ -227,20 +273,38 @@ public class Classifier10Test extends Classifier10 {
         return obj(
             "tradingStatus",
             "SECURITY_TRADING_STATUS_NORMAL_TRADING",
+            "marketOrderAvailableFlag",
+            !kind.equals("unavailable"),
             "limitOrderAvailableFlag",
-            true,
+            kind.equals("unavailable"),
             "apiTradeAvailableFlag",
             true);
       if (path.endsWith("/GetOrderBook")) {
         String k = str(b.get("instrumentId"));
         List<Object> quote = List.of(obj("price", price(k)));
-        return obj("instrumentUid", k, "orderbookTs", Instant.now(), "bids", quote, "asks", quote);
+        return obj(
+            "instrumentUid",
+            k,
+            "orderbookTs",
+            Instant.now(),
+            "bids",
+            quote,
+            "asks",
+            kind.equals("wide") ? List.of(obj("price", price(k) * 1.01)) : quote);
       }
       if (path.endsWith("/quotes/latest")) {
         String k = path.split("/instruments/")[1].split("/")[0];
         return obj(
             "quote",
-            obj("symbol", k, "timestamp", Instant.now(), "bid", price(k), "ask", price(k)));
+            obj(
+                "symbol",
+                k,
+                "timestamp",
+                Instant.now(),
+                "bid",
+                price(k),
+                "ask",
+                kind.equals("wide") ? price(k) * 1.01 : price(k)));
       }
       throw new AssertionError("Unexpected call");
     }
@@ -272,6 +336,9 @@ public class Classifier10Test extends Classifier10 {
       }
       hist.put(today.minusDays(d), row);
     }
+    universe.clear();
+    for (Asset x : top) universe.add(x.s);
+    universe.add("STOCK11");
     boolean initial = !mode.equals("rotate");
     if (initial) {
       ex.book.put(symbol("FUT1"), -1L);
@@ -288,39 +355,96 @@ public class Classifier10Test extends Classifier10 {
                 m.put("amount_STOCK11", 50000000.0);
               });
     }
-    Map<String, Object> st =
-        obj("migration", initial, "positions", new TreeMap<>(ex.book), "misses", 0);
-    save("state.json", st);
-    if (mode.equals("stop")) Files.createFile(file("STOP"));
-    boolean success = Set.of("partial", "rotate", "lost", "stress", "down").contains(mode);
-    try {
-      executePlan(st, new Account(), top, fund, !mode.equals("down"), limits);
-      check(success);
-    } catch (IllegalStateException e) {
-      if (success) throw e;
-      check(!read("state.json").containsKey("done"));
-      if (mode.equals("stop")) check(ex.submitted == 0);
-      if (mode.equals("empty")) check(ex.submitted == 3 && st.get("pending") == null);
-      if (mode.equals("reject")) check(ex.submitted == 1 && st.get("pending") == null);
-      if (mode.equals("timeout") || mode.equals("drift") || mode.equals("wrong")) {
-        check(ex.submitted == 1 && read("state.json").get("pending") != null);
-        check(ex.book.getOrDefault(symbol("FUT1"), 0L) == 0);
-        ex.kind = "normal";
-        st = read("state.json");
-        Account settled = reconcile(st);
-        executePlan(st, settled, top, fund, true, limits);
-        success = true;
+    if (mode.equals("legacy")) Files.writeString(file("state.json"), "old file, never read");
+    if (mode.equals("shortfund")) {
+      ex.book.put(fund.key, -20L);
+      ex.cash += 200;
+    }
+    if (mode.equals("mixed")) {
+      ex.book.put(symbol("STOCK0"), 100L);
+      ex.cash -= 10000;
+    }
+    if (mode.equals("delta") || mode.equals("aligned")) {
+      ex.book.clear();
+      for (int i = 0; i < 9; i++) ex.book.put(symbol("STOCK" + i), 100L);
+      if (mode.equals("delta")) {
+        ex.book.put(symbol("STOCK9"), 80L);
+        ex.cash = 2000;
+      } else {
+        ex.book.put(symbol("STOCK9"), 90L);
+        ex.book.put(fund.key, 99L);
+        ex.cash = 10;
       }
     }
+    if (mode.equals("stop")) Files.createFile(file("STOP"));
+    boolean success =
+        Set.of(
+                "partial",
+                "rotate",
+                "lost",
+                "stress",
+                "down",
+                "maxlots",
+                "slip",
+                "zero",
+                "executed",
+                "mixed",
+                "shortfund",
+                "delta",
+                "aligned",
+                "legacy")
+            .contains(mode);
+    int unconfirmed = 0;
+    try {
+      if (mode.equals("preview")) {
+        Classifier10.args = List.of("--preview");
+        rebalance(top, fund, true, null);
+        check(ex.submitted == 0);
+      } else {
+        rebalance(top, fund, !mode.equals("down"), limits);
+        check(success);
+      }
+    } catch (IllegalStateException e) {
+      if (success || mode.equals("preview")) throw e;
+      if (Set.of("stop", "active", "unavailable", "wide").contains(mode)) check(ex.submitted == 0);
+      if (mode.equals("jump")) check(ex.cash < 0 && e.getMessage().contains("below reserve"));
+      if (mode.equals("missinglimit"))
+        check(ex.submitted == 4 && e.getMessage().contains("Missing market buy limit"));
+      if (mode.equals("empty")) check(ex.submitted == 3);
+      if (mode.equals("reject")) check(ex.submitted == 1);
+      if (Set.of("timeout", "drift", "wrong", "wrongtype", "wrongfill").contains(mode)) {
+        if (mode.equals("wrongfill")) check(e.getMessage().contains("Inconsistent full fill"));
+        check(ex.submitted == 1 && !ex.book.containsKey(symbol("FUT1")));
+        unconfirmed = 1;
+        // A new process sees the settled position at the broker after the outage.
+        ex.kind = "normal";
+        ex.awaiting = false;
+        rebalance(top, fund, true, limits);
+        success = true;
+      }
+    } finally {
+      Classifier10.args = List.of("--run");
+    }
+    if (mode.equals("legacy"))
+      check(Files.readString(file("state.json")).equals("old file, never read"));
+    else check(!Files.exists(file("state.json")));
     if (success) {
-      check(!ex.awaiting && week(today).toString().equals(read("state.json").get("done")));
-      check(st.get("pending") == null && matches(map(st.get("positions")), ex.book));
-      check(ex.book.containsKey(fund.key));
+      check(!ex.awaiting);
+      if (tb() && !mode.equals("aligned")) check(ex.marketChecks > 0);
+      check(ex.book.containsKey(fund.key) != mode.equals("zero"));
+      if (mode.equals("aligned")) check(ex.submitted == 0);
+      if (mode.equals("delta")) check(ex.submitted == 2);
+      if (mode.equals("rotate") || mode.equals("partial") || mode.equals("delta")) {
+        int previous = ex.submitted;
+        rebalance(top, fund, true, limits);
+        check(ex.submitted == previous);
+      }
       if (mode.equals("down")) check(ex.book.size() == 1);
       else {
         for (int i = 0; i < 10; i++)
           check(ex.book.get(symbol("STOCK" + i)) == (i == 9 ? 90L : 100L));
-        check(ex.book.size() == 11 && ex.cash < 11);
+        if (mode.equals("zero")) check(ex.book.size() == 10 && ex.cash == 1000);
+        else check(ex.book.size() == 11 && ex.cash < 11);
       }
       if (mode.equals("partial")) check(ex.partialCount == 1);
       if (mode.equals("stress")) check(ex.submitted >= 100);
@@ -328,10 +452,15 @@ public class Classifier10Test extends Classifier10 {
     try (DirectoryStream<Path> entries = Files.newDirectoryStream(home)) {
       int logged = 0;
       for (Path v : entries) {
-        if (v.getFileName().toString().startsWith("order-")) logged++;
+        if (v.getFileName().toString().startsWith("order-")) {
+          Map<String, Object> journal = parse(Files.readString(v));
+          check("ORDER_TYPE_MARKET".equals(journal.get("orderType")));
+          check(n(journal.get("referencePrice")) > 0 && journal.containsKey("cashAfter"));
+          logged++;
+        }
         Files.delete(v);
       }
-      check(logged == ex.submitted);
+      check(logged + unconfirmed == ex.submitted);
     }
     Files.delete(home);
     System.out.println("PASS " + broker + " " + mode + " orders=" + ex.submitted);
@@ -344,8 +473,33 @@ public class Classifier10Test extends Classifier10 {
         broker = b;
         for (String mode :
             List.of(
-                "partial", "rotate", "lost", "empty", "reject", "timeout", "drift", "wrong", "stop",
-                "down", "stress")) scenario(mode);
+                "partial",
+                "rotate",
+                "lost",
+                "empty",
+                "reject",
+                "timeout",
+                "drift",
+                "wrong",
+                "stop",
+                "down",
+                "stress",
+                "slip",
+                "jump",
+                "wide",
+                "wrongtype",
+                "wrongfill",
+                "preview",
+                "aligned",
+                "delta",
+                "active",
+                "shortfund",
+                "mixed",
+                "legacy")) scenario(mode);
+        if (tb())
+          for (String mode : List.of("unavailable", "maxlots", "missinglimit", "zero"))
+            scenario(mode);
+        else scenario("executed");
       }
       home = Files.createTempDirectory("history-test");
       hist.clear();
