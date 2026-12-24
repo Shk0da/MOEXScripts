@@ -1247,6 +1247,27 @@ public class Classifier10 {
           "ORDER_STATUS_REJECTED_BY_EXCHANGE",
           "ORDER_STATUS_DENIED_BY_BROKER");
 
+  // Only needed for a positive T-Invest CNY balance. Reuse the lot for all checks in this run.
+  static long cnySellLot;
+
+  static long minCnySellLot() throws Exception {
+    if (cnySellLot > 0) return cnySellLot;
+    long smallest = Long.MAX_VALUE;
+    for (Object item : list(t("Instruments", "Currencies",
+        "instrumentStatus", "INSTRUMENT_STATUS_BASE").get("instruments"))) {
+      Map<String, Object> m = map(item);
+      if (!"rub".equalsIgnoreCase((String) m.get("currency"))
+          || m.get("nominal") == null
+          || !"cny".equalsIgnoreCase((String) map(m.get("nominal")).get("currency"))
+          || !yes(m.get("apiTradeAvailableFlag")) || !yes(m.get("sellAvailableFlag"))) continue;
+      long lot = count(m.getOrDefault("lot", 0));
+      require(lot > 0, "Некорректный лот CNY");
+      smallest = min(smallest, lot);
+    }
+    require(smallest != Long.MAX_VALUE, "Не удалось определить лот CNY у Т-Инвестиций");
+    return cnySellLot = smallest;
+  }
+
   static class Account {
     TreeMap<String, Long> pos = new TreeMap<>();
     double cash, cny;
@@ -1297,15 +1318,21 @@ public class Classifier10 {
       }
       boolean found = false;
       for (Object v : list(p.get(tb() ? "money" : "cash"))) {
-        if ("rub".equalsIgnoreCase(str(map(v).get(tb() ? "currency" : "currency_code")))) {
+        String currency = str(map(v).get(tb() ? "currency" : "currency_code"));
+        if ("rub".equalsIgnoreCase(currency)) {
           require(!found, "Duplicate RUB");
           cash += amount(v);
           found = true;
-        } else if (!tb() && "CNY".equalsIgnoreCase(str(map(v).get("currency_code")))) {
-          cny += amount(v);
-          require(cny >= 0 && Double.isFinite(cny), "Недопустимый остаток CNY");
-        } else require(amount(v) == 0, "На счёте есть остаток в " +
-            map(v).get(tb() ? "currency" : "currency_code") + ". Поддерживаются рубли и расчёты TQOY у Финама");
+        } else if ("CNY".equalsIgnoreCase(currency)) {
+          double balance = amount(v);
+          require(balance >= 0 && Double.isFinite(balance), "Недопустимый остаток CNY");
+          cny += balance;
+        } else require(amount(v) == 0, "Неподдерживаемая валюта на счёте: " + currency);
+      }
+      if (tb() && cny > 0) {
+        long lot = minCnySellLot();
+        require(cny < lot, "Остаток CNY составляет не менее одного лота (" + lot
+            + " CNY). Автоматическая продажа валюты не предусмотрена");
       }
       if (!tb()
           && p.get("portfolio_mc") != null
@@ -1827,7 +1854,10 @@ public class Classifier10 {
     require(floor >= 0 && Double.isFinite(floor), "Invalid CASH_FLOOR");
     Account a = new Account();
     System.out.printf("  Свободные средства: %.2f руб.%n", a.cash);
-    if (a.cny > 0) System.out.printf("  Остаток в юанях: %.2f CNY%n", a.cny);
+    if (tb() && a.cny > 0)
+      System.out.printf("  [SKIP] Остаток %s CNY меньше лота (%d CNY), в бюджет не включён%n",
+          BigDecimal.valueOf(a.cny).stripTrailingZeros().toPlainString(), cnySellLot);
+    else if (a.cny > 0) System.out.printf("  Остаток в юанях: %.2f CNY%n", a.cny);
     System.out.println("  Лидеры: " + top.stream().map(x -> x.s).collect(Collectors.joining(", ")));
     System.out.println("  Покупка новых акций: " + (up ? "да" : "нет") + ", фонд: " + fund.s);
     System.out.println("  Позиций на счёте: " + a.pos.size());

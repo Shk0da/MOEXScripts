@@ -31,7 +31,7 @@ public class Classifier10Test extends Classifier10 {
   static class Exchange extends BrokerIO {
     Map<String, Long> book = new TreeMap<>(), previous;
     Map<String, Object> order;
-    int submitted, statusReads, holdingsReads, fill, partialCount, marketChecks;
+    int submitted, statusReads, holdingsReads, fill, partialCount, marketChecks, currencyReads;
     double cash = 98000, oldCash, cny;
     Set<String> bondSales = new HashSet<>();
     String kind = "", key, id, client;
@@ -177,7 +177,15 @@ public class Classifier10Test extends Classifier10 {
               "futures",
               futures,
               "money",
-              List.of(obj("units", available, "currency", "rub")))
+              List.of(
+                  obj("units", available, "currency", "rub"),
+                  obj(
+                      "currency",
+                      "cny",
+                      "units",
+                      (long) cny,
+                      "nano",
+                      Math.round((cny - (long) cny) * 1e9))))
           : obj(
               "account_id",
               account,
@@ -205,6 +213,24 @@ public class Classifier10Test extends Classifier10 {
                     "accessLevel",
                     "ACCOUNT_ACCESS_LEVEL_FULL_ACCESS")));
       if (path.endsWith("/GetPositions") || path.endsWith("/" + base)) return portfolio();
+      if (path.endsWith("/Currencies")) {
+        check(tb() && ++currencyReads == 1);
+        List<Object> instruments = new ArrayList<>();
+        for (int lot : new int[] {5000, 1000, 1})
+          instruments.add(
+              obj(
+                  "currency",
+                  "rub",
+                  "nominal",
+                  obj("currency", "cny"),
+                  "lot",
+                  lot,
+                  "apiTradeAvailableFlag",
+                  true,
+                  "sellAvailableFlag",
+                  lot != 1));
+        return obj("instruments", kind.equals("cnymissing") ? List.of() : instruments);
+      }
       if (path.endsWith("/GetStopOrders")) return obj("stopOrders", List.of());
       if (kind.equals("active")
           && (path.endsWith("/GetOrders") || path.endsWith("/orders") && data == null))
@@ -318,6 +344,11 @@ public class Classifier10Test extends Classifier10 {
     Exchange ex = new Exchange();
     io = ex;
     ex.kind = mode;
+    cnySellLot = 0;
+    if (mode.equals("cnydust") || mode.equals("cnymissing")) ex.cny = 0.1;
+    if (mode.equals("cnybelow")) ex.cny = 999.999999999;
+    if (mode.equals("cnylot")) ex.cny = 1000;
+    if (mode.equals("cnynegative")) ex.cny = -0.1;
     account = "test";
     base = "accounts/test";
     park = tb() ? "TMON" : "FMMM";
@@ -399,6 +430,8 @@ public class Classifier10Test extends Classifier10 {
                 "slip",
                 "zero",
                 "executed",
+                "cnydust",
+                "cnybelow",
                 "bonds",
                 "mixed",
                 "shortfund",
@@ -418,6 +451,7 @@ public class Classifier10Test extends Classifier10 {
       }
     } catch (IllegalStateException e) {
       if (success || mode.equals("preview") || mode.equals("bondpreview")) throw e;
+      if (mode.startsWith("cny")) check(ex.submitted == 0 && e.getMessage().contains("CNY"));
       if (mode.equals("bondpartial"))
         check(ex.submitted == 1 && e.getMessage().contains("не полностью"));
       if (Set.of("stop", "active", "unavailable", "wide").contains(mode)) check(ex.submitted == 0);
@@ -448,6 +482,14 @@ public class Classifier10Test extends Classifier10 {
       check(ex.book.containsKey(fund.key) != mode.equals("zero"));
       if (mode.equals("aligned")) check(ex.submitted == 0);
       if (mode.equals("delta")) check(ex.submitted == 2);
+      if (mode.startsWith("cny")) {
+        Account verified = new Account();
+        check(
+            verified.cash == ex.cash
+                && verified.cny == ex.cny
+                && ex.currencyReads == 1
+                && cnySellLot == 1000);
+      }
       if (mode.equals("bonds")) check(ex.bondSales.size() == 4 && ex.cny == 1000);
       if (mode.equals("rotate") || mode.equals("partial") || mode.equals("delta")) {
         int previous = ex.submitted;
@@ -512,8 +554,17 @@ public class Classifier10Test extends Classifier10 {
                 "mixed",
                 "legacy")) scenario(mode);
         if (tb())
-          for (String mode : List.of("unavailable", "maxlots", "missinglimit", "zero"))
-            scenario(mode);
+          for (String mode :
+              List.of(
+                  "unavailable",
+                  "maxlots",
+                  "missinglimit",
+                  "zero",
+                  "cnydust",
+                  "cnybelow",
+                  "cnylot",
+                  "cnynegative",
+                  "cnymissing")) scenario(mode);
         else
           for (String mode : List.of("executed", "bonds", "bondpartial", "bondpreview"))
             scenario(mode);
