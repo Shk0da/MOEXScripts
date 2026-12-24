@@ -65,10 +65,10 @@ public class Classifier10Test extends Classifier10 {
       int requested = (int) (qty(body.get("quantity")) * (tb() ? size(key) : 1));
       boolean buy = str(body.get(tb() ? "direction" : "side")).endsWith("BUY");
       check(requested > 0 && requested % size(key) == 0);
-      if (key.startsWith("FUT")) check(requested == 1);
+      if (key.startsWith("FUT")) check(requested == Math.abs(book.get(key)));
       else if (key.startsWith("BOND")) {
         check(!buy && requested == book.get(key) && bondSales.add(key));
-      } else check(requested * price(key) <= n(cfg.getProperty("MAX_ORDER_RUB")));
+      }
       if (kind.equals("delta") && key.startsWith("STOCK"))
         check(buy && key.equals(symbol("STOCK9")) && requested == 10);
       if (kind.equals("maxlots") && buy && !key.startsWith("FUT"))
@@ -81,6 +81,7 @@ public class Classifier10Test extends Classifier10 {
       previous = new TreeMap<>(book);
       oldCash = cash;
       fill = requested;
+      if (kind.equals("stress") && key.startsWith("STOCK")) fill = (int) size(key);
       if (kind.equals("bondpartial")) fill--;
       if (kind.equals("empty") || kind.equals("reject")) fill = 0;
       if (kind.equals("partial") && requested > size(key) && partialCount == 0) {
@@ -201,6 +202,11 @@ public class Classifier10Test extends Classifier10 {
     Map<String, Object> call(String url, String ignored, Object data) throws Exception {
       Map<String, Object> b = data == null ? obj() : map(data);
       String path = URLDecoder.decode(url, UTF_8).split("\\?")[0];
+      if (path.endsWith("/sessions")) {
+        check(!tb() && "fake-finam".equals(b.get("secret")));
+        return obj("token", "test-session");
+      }
+      check((tb() ? "fake-tcs" : "test-session").equals(ignored));
       if (path.endsWith("/GetAccounts"))
         return obj(
             "accounts",
@@ -349,14 +355,14 @@ public class Classifier10Test extends Classifier10 {
     if (mode.equals("cnybelow")) ex.cny = 999.999999999;
     if (mode.equals("cnylot")) ex.cny = 1000;
     if (mode.equals("cnynegative")) ex.cny = -0.1;
-    account = "test";
-    base = "accounts/test";
     park = tb() ? "TMON" : "FMMM";
-    cfg.setProperty("LIVE_ACCOUNT", broker + ":test");
-    cfg.setProperty("MAX_ORDER_RUB", mode.equals("stress") ? "1000" : "5000");
-    cfg.setProperty("MAX_FUTURES", "1");
-    TradingLimits limits = new TradingLimits(broker + ":test");
-    finamSessionStart = System.nanoTime();
+    Classifier10.args = List.of("--broker", broker, "--account", "test", "--run");
+    cfg.clear();
+    cfg.setProperty("tcs.apiKey", "fake-tcs");
+    if (!tb()) cfg.setProperty("finam.apiKey", "fake-finam");
+    cfg.setProperty(tb() ? "tcs.accountId" : "finam.accountId", "different");
+    connectBroker();
+    check("test".equals(account) && "accounts/test".equals(base));
     cache.clear();
     hist.clear();
     List<Asset> top = new ArrayList<>();
@@ -443,10 +449,10 @@ public class Classifier10Test extends Classifier10 {
     try {
       if (mode.equals("preview") || mode.equals("bondpreview")) {
         Classifier10.args = List.of("--preview");
-        rebalance(top, fund, true, null);
+        rebalance(top, fund, true);
         check(ex.submitted == 0);
       } else {
-        rebalance(top, fund, !mode.equals("down"), limits);
+        rebalance(top, fund, !mode.equals("down"));
         check(success);
       }
     } catch (IllegalStateException e) {
@@ -455,9 +461,10 @@ public class Classifier10Test extends Classifier10 {
       if (mode.equals("bondpartial"))
         check(ex.submitted == 1 && e.getMessage().contains("не полностью"));
       if (Set.of("stop", "active", "unavailable", "wide").contains(mode)) check(ex.submitted == 0);
-      if (mode.equals("jump")) check(ex.cash < 0 && e.getMessage().contains("below reserve"));
+      if (mode.equals("jump"))
+        check(ex.cash < 0 && e.getMessage().contains("отрицательный остаток"));
       if (mode.equals("missinglimit"))
-        check(ex.submitted == 4 && e.getMessage().contains("Missing market buy limit"));
+        check(ex.submitted == 3 && e.getMessage().contains("Missing market buy limit"));
       if (mode.equals("empty")) check(ex.submitted == 3);
       if (mode.equals("reject")) check(ex.submitted == 1);
       if (Set.of("timeout", "drift", "wrong", "wrongtype", "wrongfill").contains(mode)) {
@@ -467,7 +474,7 @@ public class Classifier10Test extends Classifier10 {
         // A new process sees the settled position at the broker after the outage.
         ex.kind = "normal";
         ex.awaiting = false;
-        rebalance(top, fund, true, limits);
+        rebalance(top, fund, true);
         success = true;
       }
     } finally {
@@ -493,7 +500,7 @@ public class Classifier10Test extends Classifier10 {
       if (mode.equals("bonds")) check(ex.bondSales.size() == 4 && ex.cny == 1000);
       if (mode.equals("rotate") || mode.equals("partial") || mode.equals("delta")) {
         int previous = ex.submitted;
-        rebalance(top, fund, true, limits);
+        rebalance(top, fund, true);
         check(ex.submitted == previous);
       }
       if (mode.equals("down")) check(ex.book.size() == 1);
@@ -523,10 +530,35 @@ public class Classifier10Test extends Classifier10 {
     System.out.println("PASS " + broker + " " + mode + " orders=" + ex.submitted);
   }
 
+  static void propertySelection(String selectedBroker) throws Exception {
+    broker = selectedBroker;
+    io = new Exchange();
+    cfg.clear();
+    cfg.load(
+        new StringReader(
+            "tcs.apiKey=fake-tcs\nfinam.apiKey=fake-finam\n"
+                + "tcs.accountId=t-account\nfinam.accountId=f-account\n"));
+    Classifier10.args = List.of("--broker", broker, "--preview");
+    connectBroker();
+    check(account.equals(tb() ? "t-account" : "f-account"));
+    Classifier10.args = List.of("--broker", broker, "--account", "chosen", "--run");
+    connectBroker();
+    check(account.equals("chosen") && base.equals("accounts/chosen"));
+    cfg.remove(tb() ? "tcs.apiKey" : "finam.apiKey");
+    try {
+      connectBroker();
+      throw new AssertionError("Missing broker key accepted");
+    } catch (IllegalStateException e) {
+      check(e.getMessage().contains(tb() ? "tcs.apiKey" : "finam.apiKey"));
+    }
+    System.out.println("PASS " + broker + " properties and command-line account");
+  }
+
   public static void main(String[] argv) {
     try {
       Classifier10.args = List.of("--run");
       for (String b : List.of("tbank", "finam")) {
+        propertySelection(b);
         broker = b;
         for (String mode :
             List.of(

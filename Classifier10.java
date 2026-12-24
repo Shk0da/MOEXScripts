@@ -45,42 +45,20 @@ public class Classifier10 {
     if (!ok) throw new IllegalStateException(msg);
   }
 
-  static String env(String k) {
-    String x = System.getenv(k);
-    require(x != null && !x.isBlank(), "Missing " + k);
-    return x.trim();
+  static String apiKey(String name) {
+    String value = cfg.getProperty(name, "").trim();
+    require(!value.isEmpty(), "Не настроен " + name + " в application.properties");
+    return value;
   }
 
-  // Only non-secret execution settings may come from application.properties.
-  static String setting(String key) {
-    String value = cfg.getProperty(key);
-    if (value == null) return env(key);
-    require(!value.isBlank(), "Empty " + key + " in application.properties");
-    return value.trim();
-  }
-
-  static class TradingLimits {
-    final double limit;
-    final long contracts;
-
-    TradingLimits(String target) {
-      String allowed = setting("LIVE_ACCOUNT");
-      String legacy = System.getenv("LIVE_ACCOUNT");
-      require(legacy == null || allowed.equals(legacy.trim()), "Conflicting LIVE_ACCOUNT settings");
-      require(allowed.equals(target), "LIVE_ACCOUNT does not match broker and account");
-      try {
-        limit = new BigDecimal(setting("MAX_ORDER_RUB")).doubleValue();
-        require(Double.isFinite(limit) && limit > 0, "Invalid MAX_ORDER_RUB");
-      } catch (NumberFormatException e) {
-        throw new IllegalStateException("Invalid MAX_ORDER_RUB");
-      }
-      try {
-        contracts = count(setting("MAX_FUTURES"));
-        require(contracts > 0, "Invalid MAX_FUTURES");
-      } catch (NumberFormatException | ArithmeticException e) {
-        throw new IllegalStateException("Invalid MAX_FUTURES");
-      }
-    }
+  static void connectBroker() throws Exception {
+    String property = tb() ? "tcs.accountId" : "finam.accountId";
+    account = opt("--account", cfg.getProperty(property, "")).trim();
+    require(account.matches("[A-Za-z0-9_-]{1,60}"),
+        "Укажите --account или " + property + " в application.properties");
+    base = "accounts/" + account;
+    if (tb()) apiKey("tcs.apiKey");
+    else loginFinam();
   }
 
   static String str(Object x) {
@@ -845,8 +823,6 @@ public class Classifier10 {
     return URLEncoder.encode(s, UTF_8);
   }
 
-  static String tkey;
-
   // The offline execution tests supply an in-memory broker.
   static class BrokerIO {
     Map<String, Object> call(String url, String key, Object body) throws Exception {
@@ -865,7 +841,7 @@ public class Classifier10 {
     if (args.contains("--preview") && service.equals("Orders"))
       require(Set.of("GetOrders", "GetMaxLots", "GetOrderState").contains(method),
           "Запись в API запрещена при просмотре");
-    String key = service.equals("Instruments") && tkey != null ? tkey : token;
+    String key = apiKey("tcs.apiKey");
     return io.call(
         "https://invest-public-api.tbank.ru/rest/tinkoff.public.invest.api.contract.v1."
             + service
@@ -879,7 +855,7 @@ public class Classifier10 {
 
   static void loginFinam() throws Exception {
     token = str(io.call("https://api.finam.ru/v1/sessions", null,
-        obj("secret", env("FINAM_API_KEY"))).get("token"));
+        obj("secret", apiKey("finam.apiKey"))).get("token"));
     finamSessionStart = System.nanoTime();
   }
 
@@ -893,13 +869,9 @@ public class Classifier10 {
 
   // Read-only probe. No portfolio state, market-hours gate, orders or account details in logs.
   static void checkApi() throws Exception {
-    String key = tb() ? "tcs" : "finam";
-    account = opt("--account", cfg.getProperty(
-        key + ".accountId", System.getenv(tb() ? "TCS_ACCOUNT_ID" : "FINAM_ACCOUNT_ID")));
-    require(account != null && account.matches("[A-Za-z0-9_-]{1,60}"), "Set account");
-    System.out.println("Checking " + broker + " account access");
+    System.out.println("  Проверка доступа к " + (tb() ? "T-Invest" : "Finam") + "...");
+    connectBroker();
     if (tb()) {
-      token = env("TCS_API_KEY");
       boolean found = false;
       for (Object value : list(t("Users", "GetAccounts").get("accounts"))) {
         Map<String, Object> a = map(value);
@@ -916,8 +888,6 @@ public class Classifier10 {
       list(positions.get("futures"));
       list(positions.get("money"));
     } else {
-      base = "accounts/" + account;
-      loginFinam();
       Map<String, Object> positions = f(base, null);
       require(account.equals(positions.get("account_id")), "Account mismatch");
       list(positions.get("positions"));
@@ -930,8 +900,6 @@ public class Classifier10 {
       System.out.println("OK " + instrument.s + " instrument " + instrument.board);
     }
     System.out.println("Checking T-Invest fundamentals");
-    tkey = System.getenv("TCS_DATA_TOKEN");
-    if (tkey == null || tkey.isBlank()) tkey = env("TCS_API_KEY");
     String uid = null;
     for (Object item : list(t("Instruments", "Shares",
         "instrumentStatus", "INSTRUMENT_STATUS_BASE").get("instruments"))) {
@@ -974,7 +942,7 @@ public class Classifier10 {
   }
 
   static Map<String, Object> iss(String s) throws Exception {
-    return request("https://iss.moex.com/iss/" + s, null, null);
+    return io.call("https://iss.moex.com/iss/" + s, null, null);
   }
 
   static List<Map<String, Object>> pages(String path, String q) throws Exception {
@@ -1025,8 +993,6 @@ public class Classifier10 {
     }
     LocalDate last = hist.lastKey();
     require(!last.isAfter(prev), "History ahead of market");
-    tkey = System.getenv("TCS_DATA_TOKEN");
-    if (tkey == null || tkey.isBlank()) tkey = env("TCS_API_KEY");
     Map<String, String> shares = new HashMap<>(), assets = new HashMap<>();
     for (Object o :
         list(
@@ -1670,9 +1636,8 @@ public class Classifier10 {
           result.rejected ? "ERROR" : result.units < abs(q) ? "WARN" : "OK",
           p.get("ticker"), result.units, abs(q), result.status);
       require(!result.rejected, "Broker rejected order. Check order log before restarting.");
-      if (result.units > 0 && q > 0 && p.containsKey("cashFloor"))
-        require(actual.cash >= n(p.get("cashFloor")),
-            "Cash below reserve after market buy. Check account before resuming.");
+      if (result.units > 0 && q > 0 && !yes(p.get("future")))
+        require(actual.cash >= 0, "После покупки отрицательный остаток рублей. Проверьте счёт");
       return actual;
     }
     throw new IllegalStateException("Unconfirmed order " + client
@@ -1696,8 +1661,6 @@ public class Classifier10 {
     }
   }
 
-  static double floor;
-
   // Target quantities live only for this invocation. Broker balances are read after each order.
   static class Plan {
     final Map<String, Long> want = new TreeMap<>(), unfunded = new TreeMap<>();
@@ -1719,9 +1682,9 @@ public class Classifier10 {
           }
         }
         require(a.cash >= 0, "Negative free cash");
-        double budget = a.cash - floor;
+        double budget = a.cash;
         for (String k : a.pos.keySet()) budget += a.pos.get(k) * asset(k).quote()[0];
-        require(Double.isFinite(budget) && budget >= 0, "CASH_FLOOR exceeds portfolio value");
+        require(Double.isFinite(budget) && budget >= 0, "Некорректная стоимость портфеля");
         for (Asset x : top) {
           if (up || a.pos.containsKey(x.key)) {
             double px = at(hist.lastEntry().getValue(), "price_" + x.s);
@@ -1756,8 +1719,8 @@ public class Classifier10 {
       // Never sell reserve units for a share lot we cannot afford even after selling the fund.
       long parked = a.pos.getOrDefault(fund.key, 0L);
       double bid = parked == 0 ? 0 : fund.quote()[0] * (1 - CASH_BUFFER);
-      double available = a.cash + parked * bid - floor;
-      double needed = floor;
+      double available = a.cash + parked * bid;
+      double needed = 0;
       Order buy = null;
       for (Asset x : top) {
         long diff = want.getOrDefault(x.key, 0L) - a.pos.getOrDefault(x.key, 0L);
@@ -1767,7 +1730,7 @@ public class Classifier10 {
         if (feasible == 0) continue;
         needed += feasible * px;
         available -= feasible * px;
-        long allowed = (long) (max(0, a.cash - floor) / px / x.lot) * x.lot;
+        long allowed = (long) (max(0, a.cash) / px / x.lot) * x.lot;
         if (allowed > 0 && buy == null) {
           long qty = x.cashBuySize(min(feasible, allowed));
           if (qty > 0) buy = new Order(x, qty, "buy");
@@ -1787,7 +1750,7 @@ public class Classifier10 {
           want.put(x.key, held);
         }
       }
-      long units = (long) (max(0, a.cash - floor) / fund.quote()[1] / (1 + CASH_BUFFER) / fund.lot) * fund.lot;
+      long units = (long) (max(0, a.cash) / fund.quote()[1] / (1 + CASH_BUFFER) / fund.lot) * fund.lot;
       if (units > 0) {
         units = fund.cashBuySize(units);
         if (units == 0) System.out.println("  [WARN] Нет доступных лотов фонда, остаток в рублях");
@@ -1800,20 +1763,9 @@ public class Classifier10 {
     boolean run = args.contains("--run"), collect = args.contains("--collect");
     require(run || collect || args.contains("--preview"), "Use --preview, --run or --collect");
     guard();
-    TradingLimits limits = null;
     if (!collect) {
-      String key = tb() ? "tcs" : "finam";
-      account =
-          opt(
-              "--account",
-              cfg.getProperty(
-                  key + ".accountId", System.getenv(tb() ? "TCS_ACCOUNT_ID" : "FINAM_ACCOUNT_ID")));
-      require(account != null && account.matches("[A-Za-z0-9_-]{1,60}"), "Set account");
-      base = "accounts/" + account;
       System.out.println("  [1/4] Авторизация в " + (tb() ? "T-Invest" : "Finam") + "...");
-      if (run) limits = new TradingLimits(broker + ":" + account);
-      if (tb()) token = env("TCS_API_KEY");
-      else loginFinam();
+      connectBroker();
     }
     require(collect || old != null, "Missing annual model. Run --collect then --retrain.");
     if (!collect) System.out.println("  [2/4] Загрузка данных и ранжирование акций...");
@@ -1842,16 +1794,13 @@ public class Classifier10 {
       top.add(x);
     }
     System.out.println("  [3/4] Получение позиций и проверка инструментов...");
-    rebalance(top, fund, up, limits);
+    rebalance(top, fund, up);
   }
 
-  static void rebalance(List<Asset> top, Asset fund, boolean up, TradingLimits limits)
+  static void rebalance(List<Asset> top, Asset fund, boolean up)
       throws Exception {
     guard();
     boolean run = args.contains("--run");
-    require(!run || limits != null, "Missing execution limits");
-    floor = n(System.getenv().getOrDefault("CASH_FLOOR", "0"));
-    require(floor >= 0 && Double.isFinite(floor), "Invalid CASH_FLOOR");
     Account a = new Account();
     System.out.printf("  Свободные средства: %.2f руб.%n", a.cash);
     if (tb() && a.cny > 0)
@@ -1925,7 +1874,7 @@ public class Classifier10 {
         expected.values().removeIf(v -> v == 0L);
         if (end.pos.containsKey(fund.key)) expected.put(fund.key, end.pos.get(fund.key));
         require(expected.equals(end.pos), "Incomplete target portfolio");
-        require(end.cash >= floor, "Insufficient cash for CASH_FLOOR");
+        require(end.cash >= 0, "Отрицательный остаток рублей");
         System.out.println("\n================================================================");
         System.out.println("  ИТОГО РЕБАЛАНСИРОВКИ");
         System.out.println("================================================================");
@@ -1937,7 +1886,7 @@ public class Classifier10 {
         System.out.println("\n  Готово.");
         return;
       }
-      Map<String, Object> order = submit(a, o, fund, limits);
+      Map<String, Object> order = submit(a, o, fund);
       sent++;
       a = reconcile(a, order);
       if (!tb() && o.m.bond)
@@ -1947,18 +1896,17 @@ public class Classifier10 {
     }
   }
 
-  static Map<String, Object> submit(Account a, Order o, Asset fund, TradingLimits limits)
+  static Map<String, Object> submit(Account a, Order o, Asset fund)
       throws Exception {
-    require(args.contains("--run"), "Order submission requires --run");
+    require(args.contains("--run") && !args.contains("--preview"), "Отправка заявок отключена");
     Asset x = o.m;
     Account check = new Account();
     require(a.pos.equals(check.pos) && (x.future || check.cash >= a.cash), "Account changed");
     double px = x.quote()[o.q > 0 ? 1 : 0];
-    long bound = x.future ? limits.contracts : x.bond ? (tb() ? x.lot : a.pos.get(x.key))
-        : (long) (limits.limit / px / x.lot) * x.lot;
+    long bound = x.bond && tb() ? x.lot : abs(o.q);
     if (x.bond) require("close".equals(o.why) && o.q < 0, "Разрешено только закрытие облигаций");
     if (o.q > 0 && !x.future)
-      bound = min(bound, (long) (max(0, a.cash - floor) / px / (1 + CASH_BUFFER) / x.lot) * x.lot);
+      bound = min(bound, (long) (max(0, a.cash) / px / (1 + CASH_BUFFER) / x.lot) * x.lot);
     long q = Long.signum(o.q) * min(abs(o.q), bound);
     require(
         q != 0 && q % x.lot == 0 && (q > 0 || a.pos.getOrDefault(x.key, 0L) >= -q),
@@ -1992,7 +1940,6 @@ public class Classifier10 {
             o.why,
             "time",
             Instant.now());
-    if (q > 0 && !x.future) p.put("cashFloor", floor);
     if (x.yuanBond) p.put("cnyBefore", check.cny);
     System.out.printf("  [%s] %s: %d шт., рыночная заявка, котировка %s, ID запроса %s%n",
         q > 0 ? "BUY" : "SELL", x.s, abs(q), px, tb() ? client : client.substring(0,20));
