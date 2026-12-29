@@ -818,8 +818,10 @@ public class Classifier10 {
     return p;
   }
 
+  // A branch URL may serve a cached previous release even with Cache-Control: no-cache.
   static final URI UPDATE_URI = URI.create(
-      "https://raw.githubusercontent.com/Shk0da/MOEXScripts/refs/heads/master/Classifier10.java");
+      "https://raw.githubusercontent.com/Shk0da/MOEXScripts/refs/heads/master/Classifier10.java"
+          + "?update=" + System.currentTimeMillis());
 
   // Download only the public source. No broker configuration, headers or additional root CAs.
   static String downloadUpdate() throws Exception {
