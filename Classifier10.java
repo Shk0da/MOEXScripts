@@ -17,6 +17,7 @@ import java.util.*;
 import java.util.stream.*;
 import java.util.zip.*;
 import javax.net.ssl.*;
+import javax.tools.*;
 
 /**
  * Single-file Java 11+ MOEX Classifier10. Run from an isolated working directory with java
@@ -216,10 +217,7 @@ public class Classifier10 {
     return parse(rawRecord(name));
   }
 
-  static void restore() throws Exception {
-    source.position(0);
-    // Ignore any unfinished trailing frame if another process is appending data.
-    BufferedReader input = new BufferedReader(Channels.newReader(source, UTF_8.newDecoder(), 65536));
+  static void readJournal(BufferedReader input, boolean load) throws Exception {
     boolean found = false;
     for (String line; (line = input.readLine()) != null; ) {
       require(!found || line.isBlank() || line.startsWith(JOURNAL), "Unexpected source tail");
@@ -238,11 +236,16 @@ public class Classifier10 {
         require(hash(payload).equals(frame.substring(0, 64)), "Journal checksum mismatch");
         int sep = payload.indexOf(':');
         require(sep > 0, "Invalid broker record");
-        if (!payload.substring(0, sep).equals(broker)) continue;
+        if (!load || !payload.substring(0, sep).equals(broker)) continue;
         map(parse(payload.substring(sep + 1))).forEach((key, value) -> records.put(key, str(value)));
       }
     }
     require(found, "Missing Classifier10 data marker");
+  }
+
+  static void restore() throws Exception {
+    source.position(0);
+    readJournal(new BufferedReader(Channels.newReader(source, UTF_8.newDecoder(), 65536)), true);
     // Read older local snapshots only when migrating from the previous release.
     if (Files.isDirectory(home)) {
       try (DirectoryStream<Path> files = Files.newDirectoryStream(home, "*.json")) {
@@ -815,6 +818,146 @@ public class Classifier10 {
     return p;
   }
 
+  static final URI UPDATE_URI = URI.create(
+      "https://raw.githubusercontent.com/Shk0da/MOEXScripts/refs/heads/master/Classifier10.java");
+
+  // Download only the public source. No broker configuration, headers or additional root CAs.
+  static String downloadUpdate() throws Exception {
+    HttpRequest req = HttpRequest.newBuilder(UPDATE_URI)
+        .header("Cache-Control", "no-cache").timeout(Duration.ofSeconds(90)).GET().build();
+    for (int attempt = 1; ; attempt++) {
+      long delay = attempt * 1000L;
+      String error;
+      try {
+        HttpResponse<String> reply = io.send(req);
+        int status = reply.statusCode();
+        if (status == 200) return reply.body();
+        error = "HTTP " + status;
+        require(TEMPORARY_HTTP.contains(status), "GitHub " + error);
+        delay = retryDelay(reply.headers(), status, attempt);
+      } catch (SSLException e) {
+        throw new IllegalStateException("Ошибка TLS при загрузке с GitHub", e);
+      } catch (IOException e) {
+        error = e.getClass().getSimpleName();
+      }
+      require(attempt < 3 && delay <= MAX_RETRY_WAIT_MS, "Не удалось загрузить обновление. GitHub " + error);
+      System.out.printf("  [WARN] GitHub %s. Повтор %d/3 через %.1f с%n", error, attempt + 1, delay / 1000.);
+      io.pause(delay);
+    }
+  }
+
+  // Check that this JDK can compile the new script without running it or writing .class files.
+  static void checkUpdate(String text) throws Exception {
+    JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+    require(compiler != null, "Нужен JDK с компилятором Java");
+    JavaFileObject unit = new SimpleJavaFileObject(
+        URI.create("string:///Classifier10.java"), JavaFileObject.Kind.SOURCE) {
+      public CharSequence getCharContent(boolean ignoreErrors) { return text; }
+    };
+    DiagnosticCollector<JavaFileObject> errors = new DiagnosticCollector<>();
+    try (var files = new ForwardingJavaFileManager<StandardJavaFileManager>(
+        compiler.getStandardFileManager(errors, Locale.ROOT, UTF_8)) {
+      public JavaFileObject getJavaFileForOutput(Location location, String name,
+          JavaFileObject.Kind kind, FileObject sibling) {
+        return new SimpleJavaFileObject(URI.create("mem:///" + name + kind.extension), kind) {
+          public OutputStream openOutputStream() { return OutputStream.nullOutputStream(); }
+        };
+      }
+    }) {
+      boolean ok = compiler.getTask(null, files, errors,
+          List.of("-proc:none", "-implicit:none", "-g:none"), null, List.of(unit)).call();
+      require(ok, "Ошибка компиляции обновления. Рабочий файл не изменён");
+    }
+  }
+
+  static int journalStart(String text) {
+    int pos = text.indexOf("\n" + JOURNAL);
+    require(pos >= 0, "В исходнике нет строки CLASSIFIER10-DATA");
+    return pos + 1;
+  }
+
+  static String updatedCode(String remote) throws Exception {
+    int pos = journalStart(remote);
+    require(remote.length() < 32 * 1024 * 1024 && remote.indexOf('\uFFFD') < 0
+            && remote.contains("public class Classifier10 {")
+            && remote.contains("\"--update\"") && remote.contains("\"--self-test\"")
+            && remote.contains("static final String[] TRAINING")
+            && remote.substring(pos).stripTrailing().equals(JOURNAL),
+        "Неожиданное содержимое Classifier10.java на GitHub");
+    return remote.substring(0, pos);
+  }
+
+  static byte[] readSource(FileChannel file) throws IOException {
+    byte[] data = new byte[Math.toIntExact(file.size())];
+    java.nio.ByteBuffer buf = java.nio.ByteBuffer.wrap(data);
+    file.position(0);
+    while (buf.hasRemaining()) require(file.read(buf) > 0, "Ошибка чтения исходника");
+    return data;
+  }
+
+  static int localJournal(byte[] original) throws Exception {
+    byte[] marker = ("\n" + JOURNAL).getBytes(UTF_8);
+    for (int i = 0; i <= original.length - marker.length; i++) {
+      if (original[i] != 10 || !Arrays.equals(original, i, i + marker.length, marker, 0, marker.length))
+        continue;
+      int start = i + 1;
+      try (var reader = new BufferedReader(new InputStreamReader(
+          new ByteArrayInputStream(original, start, original.length - start), UTF_8.newDecoder()))) {
+        readJournal(reader, false);
+      }
+      return start;
+    }
+    throw new IllegalStateException("Нет журнала в локальном Classifier10.java");
+  }
+
+  static void writeSource(FileChannel file, byte[] code, byte[] old, int start) throws Exception {
+    file.position(0);
+    for (java.nio.ByteBuffer bytes : List.of(java.nio.ByteBuffer.wrap(code),
+        java.nio.ByteBuffer.wrap(old, start, old.length - start)))
+      while (bytes.hasRemaining()) file.write(bytes);
+    file.truncate(file.position());
+    file.force(true);
+    byte[] saved = readSource(file);
+    require(saved.length == code.length + old.length - start
+        && Arrays.equals(code, 0, code.length, saved, 0, code.length)
+        && Arrays.equals(old, start, old.length, saved, code.length, saved.length),
+        "Не удалось подтвердить запись кода и журнала");
+  }
+
+  static void update(Path path, String remote) throws Exception {
+    String code = updatedCode(remote);
+    byte[] old = Files.readAllBytes(path);
+    int start = localJournal(old);
+    String local = new String(old, 0, start, UTF_8);
+    if (local.replace("\r\n", "\n").equals(code.replace("\r\n", "\n"))) {
+      System.out.println("  [OK] Установлена версия из master. Файл не изменён");
+      return;
+    }
+    checkUpdate(code + JOURNAL + "\n");
+    installUpdate(path, code.getBytes(UTF_8), old, start);
+    System.out.printf("  [OK] Обновлён Classifier10.java. Сохранено %d байт журнала. SHA-256 кода %s%n",
+        old.length - start, hash(code));
+  }
+
+  // Keep the original in memory. All journal appends use the same short write lock.
+  static void installUpdate(Path path, byte[] code, byte[] old, int start) throws Exception {
+    try (FileChannel file = FileChannel.open(path, StandardOpenOption.READ, StandardOpenOption.WRITE);
+        FileLock writing = file.lock()) {
+      require(Arrays.equals(readSource(file), old),
+          "За время проверки файл изменился. Повторите --update");
+      try {
+        writeSource(file, code, old, start);
+      } catch (Exception e) {
+        try {
+          writeSource(file, new byte[0], old, 0);
+        } catch (Exception rollback) {
+          throw new IllegalStateException("Ошибка восстановления Classifier10.java. Проверьте файл", rollback);
+        }
+        throw new IllegalStateException("Ошибка записи. Исходный Classifier10.java восстановлен", e);
+      }
+    }
+  }
+
   static void embed(Model next, String sha) throws Exception {
     int y = (int) count(next.data.get("year"));
     Model existing = current(y);
@@ -978,6 +1121,9 @@ public class Classifier10 {
 
   // Each client is scoped to one API host. The JVM's default SSLContext stays untouched.
   static HttpClient client(URI uri) throws Exception {
+    if (UPDATE_URI.equals(uri))
+      return HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10))
+          .followRedirects(HttpClient.Redirect.NEVER).build();
     String host = uri.getHost();
     require("https".equals(uri.getScheme()) && host != null && services.contains(host)
             && uri.getUserInfo() == null && (uri.getPort() == -1 || uri.getPort() == 443),
@@ -2473,7 +2619,7 @@ public class Classifier10 {
       if (records.containsKey("candidate.json"))
         System.out.println(json(read("candidate.json").get("comparison")));
       System.out.println(
-          "java Classifier10.java --check-ssl | --check-api | --self-test | --status | --retrain"
+          "java Classifier10.java --update | --check-ssl | --check-api | --self-test | --status | --retrain"
               + " | --collect | --preview | --run");
       return;
     }
@@ -2483,6 +2629,12 @@ public class Classifier10 {
   public static void main(String[] argv) {
     try {
       args = Arrays.asList(argv);
+      if (args.contains("--update")) {
+        require(args.equals(List.of("--update")), "Используйте java Classifier10.java --update без других параметров");
+        System.out.println("=== Обновление Classifier10.java из Shk0da/MOEXScripts master ===");
+        update(sourceFile(), downloadUpdate());
+        return;
+      }
       // Disable opt-in replay of POSTs before the first HTTP client is created.
       if (args.contains("--run")) System.setProperty("jdk.httpclient.enableAllMethodRetry", "false");
       System.out.println("=== Ребалансировка портфеля (Classifier10) ===");
