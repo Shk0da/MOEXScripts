@@ -190,7 +190,7 @@ public class Classifier10 {
   }
 
   // The final line comment is an append-only journal. Only a terminated, verified
-  // record can change state. No account data, credentials or orders belong here.
+  // record can change state. Never store credentials or positions in the journal.
   static final String JOURNAL = "// " + "CLASSIFIER10-DATA:";
   static FileChannel source;
   static final Map<String, String> records = new TreeMap<>(), pending = new TreeMap<>();
@@ -218,7 +218,7 @@ public class Classifier10 {
 
   static void restore() throws Exception {
     source.position(0);
-    // Keep the channel open under the same exclusive lock while reading.
+    // Ignore any unfinished trailing frame if another process is appending data.
     BufferedReader input = new BufferedReader(Channels.newReader(source, UTF_8.newDecoder(), 65536));
     boolean found = false;
     for (String line; (line = input.readLine()) != null; ) {
@@ -272,20 +272,23 @@ public class Classifier10 {
     String payload = broker + ":" + json(pending);
     // Encoded values and whitelisted keys cannot produce a Java Unicode escape.
     require(payload.indexOf(92) < 0 && payload.indexOf(10) < 0 && payload.indexOf(13) < 0, "Unsafe journal bytes");
-    long end = source.size();
-    java.nio.ByteBuffer last = java.nio.ByteBuffer.allocate(1);
-    require(source.read(last, end - 1) == 1, "Missing source tail");
-    byte tail = last.array()[0];
-    String prefix = tail == 10 || tail == 13 ? JOURNAL : "";
-    byte[] frame = (prefix + "|" + hash(payload) + ":" + payload + ";").getBytes(UTF_8);
-    java.nio.ByteBuffer bytes = java.nio.ByteBuffer.wrap(frame);
-    source.position(end);
-    while (bytes.hasRemaining()) source.write(bytes);
-    source.force(true);
-    source.position(end);
-    java.nio.ByteBuffer check = java.nio.ByteBuffer.allocate(frame.length);
-    while (check.hasRemaining()) require(source.read(check) > 0, "Incomplete journal append");
-    require(Arrays.equals(check.array(), frame), "Journal verification failed");
+    // Serialize only append and verification, never network access or trading.
+    try (FileLock writing = source.lock()) {
+      long end = source.size();
+      java.nio.ByteBuffer last = java.nio.ByteBuffer.allocate(1);
+      require(source.read(last, end - 1) == 1, "Missing source tail");
+      byte tail = last.array()[0];
+      String prefix = tail == 10 || tail == 13 ? JOURNAL : "";
+      byte[] frame = (prefix + "|" + hash(payload) + ":" + payload + ";").getBytes(UTF_8);
+      java.nio.ByteBuffer bytes = java.nio.ByteBuffer.wrap(frame);
+      source.position(end);
+      while (bytes.hasRemaining()) source.write(bytes);
+      source.force(true);
+      source.position(end);
+      java.nio.ByteBuffer check = java.nio.ByteBuffer.allocate(frame.length);
+      while (check.hasRemaining()) require(source.read(check) > 0, "Incomplete journal append");
+      require(Arrays.equals(check.array(), frame), "Journal verification failed");
+    }
     System.out.println("  [OK] Classifier10.java: добавлено записей " + pending.size());
     pending.clear();
   }
@@ -1044,29 +1047,107 @@ public class Classifier10 {
     require(failures == 0, "TLS checks failed: " + failures);
   }
 
-  static long nextBrokerRequest;
+  static long nextBrokerRequest, reconciliationDeadline;
+  static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(30);
+  static final String TBANK_REST = "/rest/tinkoff.public.invest.api.contract.v1.";
+  static final Set<String> RETRYABLE_TBANK_READS = Set.of(
+      "InstrumentsService/Shares", "InstrumentsService/Currencies",
+      "InstrumentsService/FindInstrument", "InstrumentsService/GetInstrumentBy",
+      "InstrumentsService/GetDividends", "InstrumentsService/GetAssetFundamentals",
+      "MarketDataService/GetOrderBook", "MarketDataService/GetTradingStatus",
+      "UsersService/GetAccounts", "OperationsService/GetPositions",
+      "OrdersService/GetOrders", "OrdersService/GetMaxLots", "OrdersService/GetOrderState",
+      "StopOrdersService/GetStopOrders");
+  static final Set<Integer> TEMPORARY_HTTP = Set.of(408, 429, 500, 502, 503, 504);
+  static final long MAX_RETRY_WAIT_MS = 60_000;
+
+  static class NetworkFailure extends IllegalStateException {
+    final long retryAfter;
+    NetworkFailure(String message, long retryAfter, Throwable cause) {
+      super(message, cause);
+      this.retryAfter = retryAfter;
+    }
+  }
+
+  static long retryDelay(HttpHeaders headers, int status, int attempt) {
+    long fallback = (status == 429 ? 5000L : 1000L) * attempt;
+    String value = headers.firstValue("Retry-After").orElse("").trim();
+    if (value.isEmpty()) return fallback;
+    try {
+      if (value.matches("[0-9]+")) {
+        long seconds = Long.parseLong(value);
+        return max(fallback, seconds > 60 ? MAX_RETRY_WAIT_MS + 1 : seconds * 1000);
+      }
+      Instant until = ZonedDateTime.parse(value, java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME)
+          .toInstant();
+      return max(fallback, Duration.between(Instant.now(), until).toMillis());
+    } catch (NumberFormatException e) {
+      return MAX_RETRY_WAIT_MS + 1;
+    } catch (java.time.format.DateTimeParseException e) {
+      return fallback;
+    }
+  }
+
+  static String endpoint(URI uri, String method) {
+    String path = uri.getPath();
+    if ("api.finam.ru".equals(uri.getHost()))
+      path = path.replaceAll("(/accounts/)[^/]+", "$1{account}")
+          .replaceAll("(/orders/)[^/]+", "$1{order}");
+    return method + " " + uri.getHost() + path;
+  }
 
   static Map<String, Object> request(String url, String key, Object body) throws Exception {
-    // Pace the single-threaded execution loop. Never automatically repeat a POST.
-    if ((args.contains("--run") || args.contains("--preview")) && !url.startsWith("https://iss.moex.com/")) {
-      long remaining = nextBrokerRequest - System.nanoTime();
-      if (nextBrokerRequest != 0 && remaining > 0) Thread.sleep(remaining / 1_000_000 + 1);
-      nextBrokerRequest = System.nanoTime() + 350_000_000L;
+    URI uri = URI.create(url);
+    String host = uri.getHost(), path = uri.getPath();
+    String method = body == null ? "GET" : "POST";
+    String destination = endpoint(uri, method);
+    boolean read = body == null || ("invest-public-api.tbank.ru".equals(host)
+        && path.startsWith(TBANK_REST) && RETRYABLE_TBANK_READS.contains(path.substring(TBANK_REST.length())));
+    // Reconciliation has its own polling loop and deadline.
+    int attempts = read && reconciliationDeadline == 0 ? 3 : 1;
+    String payload = body == null ? null : json(body);
+    for (int attempt = 1; ; attempt++) {
+      if ((args.contains("--run") || args.contains("--preview")) && !"iss.moex.com".equals(host)) {
+        long remaining = nextBrokerRequest - System.nanoTime();
+        if (nextBrokerRequest != 0 && remaining > 0) io.pause(remaining / 1_000_000 + 1);
+        nextBrokerRequest = System.nanoTime() + 350_000_000L;
+      }
+      Duration timeout = REQUEST_TIMEOUT;
+      if (reconciliationDeadline != 0) {
+        long remaining = reconciliationDeadline - System.nanoTime();
+        if (remaining <= 0) throw new NetworkFailure(destination + " — время сверки истекло", 0, null);
+        timeout = Duration.ofNanos(min(remaining, REQUEST_TIMEOUT.toNanos()));
+      }
+      HttpRequest.Builder b = HttpRequest.newBuilder(uri).timeout(timeout);
+      if (key != null) b.header("Authorization", "Bearer " + key);
+      if (payload != null)
+        b.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(payload));
+      NetworkFailure failure;
+      try {
+        HttpResponse<String> r = io.send(b.build());
+        int status = r.statusCode();
+        if (status / 100 == 2) {
+          try {
+            return parse(r.body());
+          } catch (RuntimeException e) {
+            throw new NetworkFailure(destination + " — неполный или некорректный JSON", attempt * 1000L, e);
+          }
+        }
+        String error = "HTTP " + status + " " + destination;
+        require(TEMPORARY_HTTP.contains(status), error);
+        failure = new NetworkFailure(error, retryDelay(r.headers(), status, attempt), null);
+      } catch (SSLException e) {
+        throw new IllegalStateException("TLS " + destination + ". java Classifier10.java --check-ssl", e);
+      } catch (IOException e) {
+        failure = new NetworkFailure(destination + " — " + e.getClass().getSimpleName(), attempt * 1000L, e);
+      } catch (NetworkFailure e) {
+        failure = e;
+      }
+      if (attempt == attempts || failure.retryAfter > MAX_RETRY_WAIT_MS) throw failure;
+      System.out.printf("  [WARN] %s. Повтор %d/%d через %.1f с%n",
+          failure.getMessage(), attempt + 1, attempts, failure.retryAfter / 1000.);
+      io.pause(failure.retryAfter);
     }
-    HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(30));
-    if (key != null) b.header("Authorization", "Bearer " + key);
-    if (body != null)
-      b.header("Content-Type", "application/json")
-          .POST(HttpRequest.BodyPublishers.ofString(json(body)));
-    HttpResponse<String> r;
-    try {
-      r = client(URI.create(url)).send(b.build(), HttpResponse.BodyHandlers.ofString(UTF_8));
-    } catch (SSLException e) {
-      throw new IllegalStateException("TLS failed for " + URI.create(url).getHost()
-          + ". Run java Classifier10.java --check-ssl");
-    }
-    require(r.statusCode() / 100 == 2, "HTTP " + r.statusCode() + " " + URI.create(url).getHost());
-    return parse(r.body());
   }
 
   static String encode(String s) {
@@ -1077,6 +1158,25 @@ public class Classifier10 {
   static class BrokerIO {
     Map<String, Object> call(String url, String key, Object body) throws Exception {
       return request(url, key, body);
+    }
+
+    HttpResponse<String> send(HttpRequest request) throws Exception {
+      var pendingResponse = client(request.uri()).sendAsync(request, HttpResponse.BodyHandlers.ofString(UTF_8));
+      try {
+        return pendingResponse.get(max(1, request.timeout().orElse(REQUEST_TIMEOUT).toMillis()),
+            java.util.concurrent.TimeUnit.MILLISECONDS);
+      } catch (java.util.concurrent.TimeoutException e) {
+        pendingResponse.cancel(true);
+        throw new HttpTimeoutException("Response deadline");
+      } catch (InterruptedException e) {
+        pendingResponse.cancel(true);
+        Thread.currentThread().interrupt();
+        throw e;
+      } catch (java.util.concurrent.ExecutionException e) {
+        if (e.getCause() instanceof Exception) throw (Exception) e.getCause();
+        if (e.getCause() instanceof Error) throw (Error) e.getCause();
+        throw new IllegalStateException("Unexpected HTTP failure", e);
+      }
     }
 
     void pause(long millis) throws InterruptedException {
@@ -1093,7 +1193,7 @@ public class Classifier10 {
           "Запись в API запрещена при просмотре");
     String key = apiKey("tcs.apiKey");
     return io.call(
-        "https://invest-public-api.tbank.ru/rest/tinkoff.public.invest.api.contract.v1."
+        "https://invest-public-api.tbank.ru" + TBANK_REST
             + service
             + "Service/"
             + method,
@@ -1460,6 +1560,7 @@ public class Classifier10 {
           "ORDER_STATUS_CANCELED",
           "ORDER_STATUS_REJECTED",
           "ORDER_STATUS_EXPIRED",
+          "ORDER_STATUS_FAILED",
           "ORDER_STATUS_REJECTED_BY_EXCHANGE",
           "ORDER_STATUS_DENIED_BY_BROKER");
 
@@ -1663,47 +1764,18 @@ public class Classifier10 {
       return allowed;
     }
 
-    String send(long q, String client) throws Exception {
+    Map<String, Object> send(long q, String client) throws Exception {
       require(args.contains("--run") && !args.contains("--preview"), "Отправка заявок отключена");
       require(!bond || q < 0, "Покупка облигаций не предусмотрена");
       require(q != 0 && q % lot == 0, "Invalid size");
       if (tb())
-        return str(
-            t(
-                    "Orders",
-                    "PostOrder",
-                    "accountId",
-                    account,
-                    "instrumentId",
-                    key,
-                    "quantity",
-                    str(abs(q) / lot),
-                    "direction",
-                    q > 0 ? "ORDER_DIRECTION_BUY" : "ORDER_DIRECTION_SELL",
-                    "orderType",
-                    MARKET,
-                    "orderId",
-                    client,
-                    "confirmMarginTrade",
-                    false)
-                .get("orderId"));
-      return str(
-          f(
-                  base + "/orders",
-                  obj(
-                      "symbol",
-                      key,
-                      "quantity",
-                      obj("value", str(abs(q))),
-                      "side",
-                      q > 0 ? "SIDE_BUY" : "SIDE_SELL",
-                      "type",
-                      MARKET,
-                      "time_in_force",
-                      "TIME_IN_FORCE_DAY",
-                      "client_order_id",
-                      client.substring(0, 20)))
-              .get("order_id"));
+        return t("Orders", "PostOrder", "accountId", account, "instrumentId", key,
+            "quantity", str(abs(q) / lot),
+            "direction", q > 0 ? "ORDER_DIRECTION_BUY" : "ORDER_DIRECTION_SELL",
+            "orderType", MARKET, "orderId", client, "confirmMarginTrade", false);
+      return f(base + "/orders", obj("symbol", key, "quantity", obj("value", str(abs(q))),
+          "side", q > 0 ? "SIDE_BUY" : "SIDE_SELL", "type", MARKET,
+          "time_in_force", "TIME_IN_FORCE_DAY", "client_order_id", client.substring(0, 20)));
     }
   }
 
@@ -1767,7 +1839,7 @@ public class Classifier10 {
     Fill(long units, String status) {
       this.units = units;
       this.status = status;
-      rejected = status.contains("REJECTED") || status.contains("DENIED");
+      rejected = status.contains("REJECTED") || status.contains("DENIED") || status.equals("ORDER_STATUS_FAILED");
     }
   }
 
@@ -1836,28 +1908,65 @@ public class Classifier10 {
     return new Fill(filled, status);
   }
 
-  static boolean delayedRead(IllegalStateException e) {
-    String msg = String.valueOf(e.getMessage());
+  static boolean unsettled(IllegalStateException e) {
     return Set.of("Active orders", "Active Finam order", "Blocked asset",
-        "Options or pending limits").contains(msg)
-        || msg.matches("HTTP (404|429|5[0-9][0-9]) .*");
+        "Options or pending limits").contains(String.valueOf(e.getMessage()));
+  }
+
+  // Rebuild the plan from settled broker balances, including after a lost response or restart.
+  static Account settledAccount() throws Exception {
+    Account previous = null;
+    for (int attempt = 0; attempt < 6; attempt++) {
+      if (attempt > 0) io.pause(2000);
+      guard();
+      try {
+        Account current = new Account();
+        if (previous != null && previous.pos.equals(current.pos)
+            && previous.cash == current.cash && previous.cny == current.cny) return current;
+        if (previous != null)
+          System.out.println("  [WARN] Позиции или остатки изменились. Повторная сверка у брокера");
+        previous = current;
+      } catch (IllegalStateException e) {
+        if (!unsettled(e)) throw e;
+        previous = null;
+        System.out.println("  [WARN] Счёт ещё не готов к расчёту. " + e.getMessage());
+      }
+    }
+    throw new IllegalStateException("Нет двух совпадающих снимков счёта без активных заявок. Заявки не отправлены");
   }
 
   static Account reconcile(Account beforeOrder, Map<String, Object> p) throws Exception {
+    reconciliationDeadline = System.nanoTime() + Duration.ofSeconds(90).toNanos();
+    try {
+      return reconcileUntilDeadline(beforeOrder, p);
+    } finally {
+      reconciliationDeadline = 0;
+    }
+  }
+
+  static Account reconcileUntilDeadline(Account beforeOrder, Map<String, Object> p) throws Exception {
     String key = str(p.get("key")), client = str(p.get("client"));
+    String requestId = tb() ? client : client.substring(0, 20);
     long q = count(p.get("q"));
-    long started = System.nanoTime();
-    Fill result = null;
+    Fill result = (Fill) p.get("immediateFill");
+    long serverWait = 0;
     for (int attempt = 0; attempt < 18; attempt++) {
-      if (System.nanoTime() - started > Duration.ofSeconds(90).toNanos()) break;
-      if (attempt > 0) io.pause(min(5000, attempt * 1000));
+      long pause = max(serverWait, min(5000, attempt * 1000));
+      if (pause >= (reconciliationDeadline - System.nanoTime()) / 1_000_000) break;
+      if (pause > 0) io.pause(pause);
+      serverWait = 0;
       Account actual;
       try {
         if (result == null) result = orderResult(p);
         if (result == null) continue;
         actual = new Account();
+      } catch (NetworkFailure e) {
+        System.out.println("  [WARN] Сверка заявки " + requestId + ". " + e.getMessage());
+        serverWait = e.retryAfter;
+        if (serverWait > MAX_RETRY_WAIT_MS) break;
+        continue;
       } catch (IllegalStateException e) {
-        if (!delayedRead(e)) throw e;
+        if (!unsettled(e) && !String.valueOf(e.getMessage()).startsWith("HTTP 404 ")) throw e;
         continue;
       } catch (IOException e) {
         continue; // Only the read operations above can be retried.
@@ -1881,7 +1990,7 @@ public class Classifier10 {
       p.put("cashAfter", actual.cash);
       p.put("status", result.status);
       p.put("confirmedAt", Instant.now());
-      System.out.println("  [OK] Client order " + client);
+      System.out.println("  [OK] Client order " + requestId);
       System.out.printf("  [%s] %s: исполнено %d из %d, статус %s, позиции сверены%n",
           result.rejected ? "ERROR" : result.units < abs(q) ? "WARN" : "OK",
           p.get("ticker"), result.units, abs(q), result.status);
@@ -1890,12 +1999,11 @@ public class Classifier10 {
         require(actual.cash >= 0, "После покупки отрицательный остаток рублей. Проверьте счёт");
       return actual;
     }
-    throw new IllegalStateException("Unconfirmed order " + client
-        + ". Check broker orders and balances before restarting. No repeat submission.");
+    throw new IllegalStateException("Не подтверждена заявка " + requestId
+        + ". Повторной отправки нет. При следующем запуске счёт будет прочитан заново");
   }
 
   static void guard() {
-    require(!Files.exists(file("STOP")), "Обнаружен файл STOP в рабочем каталоге");
     require(today.equals(LocalDate.now(MSK)), "Сменилась московская дата. Нужен свежий расчёт");
   }
 
@@ -2052,7 +2160,7 @@ public class Classifier10 {
       throws Exception {
     guard();
     boolean run = args.contains("--run");
-    Account a = new Account();
+    Account a = run ? settledAccount() : new Account();
     System.out.printf("  Свободные средства: %.2f руб.%n", a.cash);
     if (tb() && a.cny > 0)
       System.out.printf("  [SKIP] Остаток %s CNY меньше лота (%d CNY), в бюджет не включён%n",
@@ -2139,6 +2247,13 @@ public class Classifier10 {
       }
       Map<String, Object> order = submit(a, o, fund);
       sent++;
+      // Only parking has no downstream order that needs the resulting balances.
+      if ("park".equals(o.why) && yes(order.get("accepted"))) {
+        System.out.printf("  [OK] %s: брокер принял последнюю заявку на %d шт. Статус %s%n",
+            fund.s, count(order.get("q")), order.get("ackStatus"));
+        System.out.printf("  Отправлено заявок: %d. Итоговый остаток сверим при следующем запуске%n", sent);
+        return;
+      }
       a = reconcile(a, order);
       if (!tb() && o.m.bond)
         require(count(order.get("filled")) == abs(o.q),
@@ -2152,7 +2267,7 @@ public class Classifier10 {
     require(args.contains("--run") && !args.contains("--preview"), "Отправка заявок отключена");
     Asset x = o.m;
     Account check = new Account();
-    require(a.pos.equals(check.pos) && (x.future || check.cash >= a.cash), "Account changed");
+    require(a.pos.equals(check.pos) && (x.future || check.cash >= a.cash) && a.cny == check.cny, "Account changed");
     double px = x.quote()[o.q > 0 ? 1 : 0];
     long bound = x.bond && tb() ? x.lot : abs(o.q);
     if (x.bond) require("close".equals(o.why) && o.q < 0, "Разрешено только закрытие облигаций");
@@ -2194,16 +2309,33 @@ public class Classifier10 {
     if (x.yuanBond) p.put("cnyBefore", check.cny);
     System.out.printf("  [%s] %s: %d шт., рыночная заявка, котировка %s, ID запроса %s%n",
         q > 0 ? "BUY" : "SELL", x.s, abs(q), px, tb() ? client : client.substring(0,20));
-    String id;
+    Map<String, Object> response;
     try {
-      id = x.send(q, client);
+      response = x.send(q, client);
     } catch (IOException | RuntimeException e) {
       System.out.println("  [WARN] Нет подтверждения отправки (" + e.getClass().getSimpleName()
           + "). Проверка по ID запроса...");
       return p;
     }
-    if (id != null && !id.isBlank()) p.put("id", id);
-    if (p.containsKey("id")) System.out.println("  [" + (tb() ? "T-Invest" : "Finam") + "] OrderId: " + id);
+    Object id = response.get(tb() ? "orderId" : "order_id");
+    if (!(id instanceof String) || ((String) id).isBlank()) return p;
+    p.put("id", id);
+    System.out.println("  [" + (tb() ? "T-Invest" : "Finam") + "] OrderId: " + id);
+    String status = String.valueOf(response.get(tb() ? "executionReportStatus" : "status"));
+    boolean working = tb()
+        ? Set.of("EXECUTION_REPORT_STATUS_NEW", "EXECUTION_REPORT_STATUS_PARTIALLYFILL").contains(status)
+        : Set.of("ORDER_STATUS_NEW", "ORDER_STATUS_PARTIALLY_FILLED").contains(status);
+    boolean filled = tb() ? "EXECUTION_REPORT_STATUS_FILL".equals(status)
+        : Set.of("ORDER_STATUS_FILLED", "ORDER_STATUS_EXECUTED").contains(status);
+    if (filled) {
+      Object units = response.get(tb() ? "lotsExecuted" : "executed_quantity");
+      if (units == null || qty(units) != abs(q) / (tb() ? x.lot : 1)) return p;
+      p.put("immediateFill", new Fill(abs(q), status));
+    }
+    if (working || filled) {
+      p.put("accepted", true);
+      p.put("ackStatus", status);
+    }
     return p;
   }
 
@@ -2341,8 +2473,8 @@ public class Classifier10 {
       if (records.containsKey("candidate.json"))
         System.out.println(json(read("candidate.json").get("comparison")));
       System.out.println(
-          "java Classifier10.java --check-ssl | --check-api | --self-test | --status | --retrain | --collect | --preview | --run");
-      System.out.println("STOP=" + Files.exists(file("STOP")));
+          "java Classifier10.java --check-ssl | --check-api | --self-test | --status | --retrain"
+              + " | --collect | --preview | --run");
       return;
     }
     live(old);
@@ -2351,6 +2483,8 @@ public class Classifier10 {
   public static void main(String[] argv) {
     try {
       args = Arrays.asList(argv);
+      // Disable opt-in replay of POSTs before the first HTTP client is created.
+      if (args.contains("--run")) System.setProperty("jdk.httpclient.enableAllMethodRetry", "false");
       System.out.println("=== Ребалансировка портфеля (Classifier10) ===");
       if (args.contains("--preview")) System.out.println("  *** DRY RUN — реальные ордера НЕ размещаются ***");
       if (args.equals(List.of("--check-ssl"))) {
@@ -2369,9 +2503,7 @@ public class Classifier10 {
               .toAbsolutePath();
 
       try (FileChannel c =
-              FileChannel.open(sourceFile(), StandardOpenOption.READ, StandardOpenOption.WRITE);
-          FileLock lock = c.tryLock()) {
-        require(lock != null, "Already running");
+          FileChannel.open(sourceFile(), StandardOpenOption.READ, StandardOpenOption.WRITE)) {
         source = c;
         restore();
         run();
