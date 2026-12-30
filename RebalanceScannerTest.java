@@ -36,6 +36,22 @@ public class RebalanceScannerTest {
             if (action.ticker.equals("TMON@")) check(action.quantity <= 23, "TMON cannot exceed target deficit");
         }
         check(total <= 9800.01, "Must preserve 2% cash buffer");
+
+        int plannedTmon = 0;
+        for (RebalanceScanner.RebalanceAction a : plan) {
+            if ("TMON@".equals(a.ticker)) plannedTmon += a.quantity;
+        }
+        check(plannedTmon == 23, "Money-market target must be reserved before stock orders");
+
+        List<RebalanceScanner.RebalanceAction> cashShortPlan = RebalanceScanner.planBuys(
+            Arrays.asList(sberp, phor, tmon), 1000);
+        int stockOrders = 0, moneyFundLots = 0;
+        for (RebalanceScanner.RebalanceAction a : cashShortPlan) {
+            if ("TMON@".equals(a.ticker)) moneyFundLots += a.quantity;
+            else stockOrders += a.quantity;
+        }
+        check(moneyFundLots > 0, "Prioritize affordable money-fund allocation under cash shortage");
+        check(stockOrders <= 58 + 1, "Never exceed total stock requirements");
         check(RebalanceScanner.calcLots(0, 100, 1) == 0, "Zero cash");
         check(RebalanceScanner.calcLots(100, 0, 1) == 0, "Missing price");
         check(RebalanceScanner.calcLots(1000, 100, 10) == 1, "Lot sizing");
