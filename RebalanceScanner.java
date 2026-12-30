@@ -271,9 +271,9 @@ public class RebalanceScanner {
     static Map<String, Double> getLastPrices(List<String> instIds) {
         if (instIds.isEmpty()) return Collections.emptyMap();
         StringBuilder sb = new StringBuilder();
-        for (String id : instIds) { if (sb.length() > 0) sb.append(","); sb.append("\\"").append(id).append("\\""); }
+        for (String id : instIds) { if (sb.length() > 0) sb.append(","); sb.append("\"").append(id).append("\""); }
         String json = post("https://invest-public-api.tbank.ru/rest/tinkoff.public.invest.api.contract.v1.MarketDataService/GetLastPrices",
-            "{\\"instrumentId\\": [" + sb + "]}", 2, false);
+            "{\"instrumentId\": [" + sb + "]}", 2, false);
         if (json == null) return Collections.emptyMap();
         Map<String, Double> result = new LinkedHashMap<>();
         for (String p : extractNestedArray(json, "lastPrices")) {
@@ -669,7 +669,7 @@ public class RebalanceScanner {
 
     static String getOrderState(String accountId, String orderId) {
         String json = post("https://invest-public-api.tbank.ru/rest/tinkoff.public.invest.api.contract.v1.OrdersService/GetOrderState",
-            "{\\"accountId\\": \\"" + accountId + "\\", \\"orderId\\": \\"" + orderId + "\\"}", 2, false);
+            "{\"accountId\": \"" + accountId + "\", \"orderId\": \"" + orderId + "\"}", 2, false);
         if (json == null) return null;
         return extractString(json, "executionReportStatus");
     }
@@ -699,7 +699,7 @@ public class RebalanceScanner {
 
     static List<String> getActiveOrders(String accountId) {
         String json = post("https://invest-public-api.tbank.ru/rest/tinkoff.public.invest.api.contract.v1.OrdersService/GetOrders",
-            "{\\"accountId\\": \\"" + accountId + "\\"}", 2, false);
+            "{\"accountId\": \"" + accountId + "\"}", 2, false);
         if (json == null) return null;
         List<String> orderIds = new ArrayList<>();
         for (String order : extractNestedArray(json, "orders")) {
