@@ -1,0 +1,23 @@
+name: RebalanceScanner safety tests
+on:
+  pull_request:
+    paths:
+      - 'RebalanceScanner.java'
+      - 'RebalanceScannerTest.java'
+      - '.github/workflows/rebalance-scanner-tests.yml'
+  push:
+    branches:
+      - 'fix/rebalance-scanner-safety-20261230'
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Compile
+        run: javac RebalanceScanner.java RebalanceScannerTest.java
+      - name: Regression tests (offline)
+        run: java RebalanceScannerTest
