@@ -796,6 +796,12 @@ public class RebalanceScanner {
                 System.out.println("  [ERROR] Нет актуального стакана для покупки " + a.ticker + ". Торговля остановлена.");
                 return;
             }
+            if (a.price <= 0 || Math.abs(book[1] / a.price - 1.0) > 0.05) {
+                System.out.println("  [ERROR] Аномальное изменение цены " + a.ticker + ": план=" +
+                    fmt(a.price, 2) + ", стакан=" + fmt(book[1], 2) +
+                    ". Возможна ошибка идентификации инструмента. Торговля остановлена.");
+                return;
+            }
             pricedBuys.add(new RebalanceAction("BUY", a.ticker, a.figi, a.classCode, a.uid,
                 a.quantity, a.lot, book[1], a.quantity * (double)a.lot * book[1]));
         }
@@ -821,6 +827,10 @@ public class RebalanceScanner {
             double[] book = fetchPrices(a);
             if (liveCash == null || book == null) {
                 System.out.println("  [ERROR] Цена или кэш недоступны; дальнейшая торговля остановлена.");
+                return;
+            }
+            if (Math.abs(book[1] / a.price - 1.0) > 0.05) {
+                System.out.println("  [ERROR] Цена " + a.ticker + " отклонилась от проверенной более чем на 5%. Останавливаю торговлю.");
                 return;
             }
             int affordable = calcLots(liveCash * 0.98, book[1], a.lot);
