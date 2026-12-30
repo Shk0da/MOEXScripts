@@ -373,18 +373,35 @@ public class RebalanceScanner {
 
     // ── Rebalance logic ──────────────────────────────────────────────
 
+    static boolean hasCompatibleType(InstrumentInfo inst, RebalanceTarget target) {
+        String actual = inst.instrumentType == null ? "" : inst.instrumentType.trim().toLowerCase(US);
+        if (actual.isEmpty()) return true; // Some FindInstrument responses omit the string type.
+        if ("STOCK".equals(target.instrumentType))
+            return actual.equals("share") || actual.equals("stock") || actual.equals("instrument_type_share");
+        if ("BOND".equals(target.instrumentType))
+            return actual.equals("bond") || actual.equals("instrument_type_bond");
+        return actual.equals("etf") || actual.equals("instrument_type_etf");
+    }
+
+    /** Require an exact ticker plus the expected exchange section.
+     * T_TQBR is T-Technologies, not US AT&T (T_SPBXM).
+     * Do not use the first fuzzy search hit when the ticker is short. */
     static InstrumentInfo findBestInstrument(List<InstrumentInfo> instruments, RebalanceTarget target) {
-        String expectedType = "STOCK".equals(target.instrumentType) ? "share" :
-            "BOND".equals(target.instrumentType) ? "bond" : "etf";
-        List<InstrumentInfo> exact = new ArrayList<>();
-        for (InstrumentInfo inst : instruments) {
-            if (inst.ticker.equalsIgnoreCase(target.ticker) &&
-                inst.instrumentType.equalsIgnoreCase(expectedType)) exact.add(inst);
+        List<String> preferredSections = "STOCK".equals(target.instrumentType)
+            ? Arrays.asList("TQBR") : "BOND".equals(target.instrumentType)
+            ? Arrays.asList("TQOB", "TQCB") : Arrays.asList("TQTF", "SPBRU");
+        for (String section : preferredSections) {
+            List<InstrumentInfo> matches = new ArrayList<>();
+            for (InstrumentInfo inst : instruments) {
+                if (inst.ticker.equalsIgnoreCase(target.ticker)
+                    && section.equalsIgnoreCase(inst.classCode)
+                    && hasCompatibleType(inst, target)
+                    && inst.lot > 0) matches.add(inst);
+            }
+            if (matches.size() == 1) return matches.get(0);
+            if (matches.size() > 1) return null; // Ambiguous even within the same trading section.
         }
-        for (String preferred : Arrays.asList("TQBR", "SPBRU")) {
-            for (InstrumentInfo inst : exact) if (preferred.equalsIgnoreCase(inst.classCode)) return inst;
-        }
-        return exact.isEmpty() ? null : exact.get(0);
+        return null;
     }
 
     static Object[] calculateRebalance(List<RebalanceTarget> targets, List<TcsPortfolioPosition> positions,
@@ -447,7 +464,11 @@ public class RebalanceScanner {
 
             InstrumentInfo instrument = findBestInstrument(allInstruments, target);
             if (instrument == null) {
-                System.out.println("  [ERROR] Нет точного совпадения типа/тикера для " + target.ticker);
+                System.out.println("  [ERROR] Нет единственного совпадения тикера/площадки для " + target.ticker);
+                for (InstrumentInfo candidate : allInstruments)
+                    if (candidate.ticker.equalsIgnoreCase(target.ticker))
+                        System.out.println("    Кандидат: " + candidate.ticker + " " + candidate.classCode
+                            + " type=" + candidate.instrumentType + " figi=" + candidate.figi);
                 missingMarketData = true;
                 analyses.add(new InstrumentAnalysis(target, null, 0, 0, 0, totalPortfolioValue * target.weightPercent / 100.0, 0, 0));
                 continue;
@@ -989,6 +1010,12 @@ public class RebalanceScanner {
         printRebalanceReport(analyses, actions);
 
         // Execute if auto mode
+        if (autoMode && positions.stream().anyMatch(p -> "futures".equalsIgnoreCase(p.instrumentType)
+            && p.quantity != 0.0)) {
+            System.out.println("  [ERROR] --auto заблокирован: в портфеле есть открытые фьючерсы. "
+                + "Гарантийное обеспечение и свободные средства требуют отдельной проверки.");
+            return;
+        }
         if (autoMode && !actions.isEmpty()) {
             List<RebalanceAction> sellActions = new ArrayList<>();
             List<RebalanceAction> buyActions = new ArrayList<>();
