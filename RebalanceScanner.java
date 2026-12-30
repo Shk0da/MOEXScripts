@@ -282,18 +282,41 @@ public class RebalanceScanner {
         for (String id : instIds) { if (sb.length() > 0) sb.append(","); sb.append("\"").append(id).append("\""); }
         String json = post("https://invest-public-api.tbank.ru/rest/tinkoff.public.invest.api.contract.v1.MarketDataService/GetLastPrices",
             "{\"instrumentId\": [" + sb + "]}", 2, false);
-        return json == null ? Collections.emptyMap() : parseLastPrices(json);
-    }
-
-    static Double lastPriceFor(InstrumentInfo inst) {
-        String id = !inst.uid.isEmpty() ? inst.uid : (!inst.figi.isEmpty() ? inst.figi : inst.ticker + "_" + inst.classCode);
-        Map<String, Double> prices = getLastPrices(Collections.singletonList(id));
-        if (!inst.uid.isEmpty() && prices.containsKey(inst.uid)) return prices.get(inst.uid);
-        if (!inst.figi.isEmpty() && prices.containsKey(inst.figi)) return prices.get(inst.figi);
-        return prices.get(inst.ticker + "_" + inst.classCode);
+        if (json == null) return Collections.emptyMap();
+        Map<String, Double> result = new LinkedHashMap<>();
+        for (String p : extractNestedArray(json, "lastPrices")) {
+            String figi = extractString(p, "figi");
+            String uid = extractString(p, "uid");
+            Double price = extractMoney(p, "price");
+            if (price == null) continue;
+            String key = uid.isEmpty() ? figi : uid;
+            if (!key.isEmpty()) result.put(key, price);
+        }
+        return result;
     }
 
     static Double getCandlesByUid(String uid) {
+        String json = post("https://invest-public-api.tbank.ru/rest/tinkoff.public.invest.api.contract.v1.MarketDataService/GetCandles",
+            "{\"instrumentId\": \"" + uid + "\", \"interval\": \"CANDLE_INTERVAL_DAY\", \"limit\": 1}", 2, true);
+        if (json == null) return null;
+        List<String> candles = extractNestedArray(json, "candles");
+        if (candles.isEmpty()) return null;
+        return extractMoney(candles.get(0), "close");
+    }
+
+    /** Extra fallback only for X5. Does not change price lookup of other instruments. */
+    static Double getLastPriceForX5(InstrumentInfo inst) {
+        String id = !inst.uid.isEmpty() ? inst.uid : inst.figi;
+        if (id.isEmpty()) return null;
+        String json = post("https://invest-public-api.tbank.ru/rest/tinkoff.public.invest.api.contract.v1.MarketDataService/GetLastPrices",
+            "{\"instrumentId\": [\"" + id + "\"]}", 2, false);
+        if (json == null) return null;
+        Map<String, Double> prices = parseLastPrices(json);
+        if (!inst.uid.isEmpty() && prices.containsKey(inst.uid)) return prices.get(inst.uid);
+        return prices.get(inst.figi);
+    }
+
+    static Double getCandlesForX5(String uid) {
         Instant to = Instant.now(), from = to.minus(Duration.ofDays(10));
         String json = post("https://invest-public-api.tbank.ru/rest/tinkoff.public.invest.api.contract.v1.MarketDataService/GetCandles",
             "{\"instrumentId\": \"" + uid + "\", \"from\": \"" + from +
@@ -537,12 +560,17 @@ public class RebalanceScanner {
                 System.out.printf("    %s: стакан ask = %.2f руб.\n", target.ticker, midPrice);
                 price = midPrice;
             } else {
-                Double fallback = lastPriceFor(instrument);
+                Map<String, Double> lastPrices = getLastPrices(Collections.singletonList(instrumentId));
+                Double fallback = lastPrices.get(instrumentId);
+                if (fallback == null && "X5".equalsIgnoreCase(target.ticker))
+                    fallback = getLastPriceForX5(instrument);
                 if (fallback != null) {
                     System.out.printf("    %s: последняя цена = %.2f руб. (стакан недоступен)\n", target.ticker, fallback);
                     price = fallback;
                 } else {
-                    Double candlePrice = !instrument.uid.isEmpty() ? getCandlesByUid(instrument.uid) : null;
+                    Double candlePrice = !instrument.uid.isEmpty()
+                        ? ("X5".equalsIgnoreCase(target.ticker) ? getCandlesForX5(instrument.uid)
+                            : getCandlesByUid(instrument.uid)) : null;
                     if (candlePrice != null) {
                         System.out.printf("    %s: цена свечи = %.2f руб. (стакан недоступен)\n", target.ticker, candlePrice);
                         price = candlePrice;
