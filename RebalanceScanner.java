@@ -103,13 +103,13 @@ public class RebalanceScanner {
             // Used only on an isolated MoneyValue object inside a money array.
             scope = json;
         } else {
-            Matcher object = Pattern.compile("\\\"" + Pattern.quote(key) + "\\\"\\s*:\\s*\\{([^{}]*)\\}").matcher(json);
+            Matcher object = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*\\{([^{}]*)\\}").matcher(json);
             if (!object.find()) return null;
             scope = object.group(1);
         }
-        Matcher unitsMatcher = Pattern.compile("\\\"units\\\"\\s*:\\s*\\\"?(-?\\d+)\\\"?").matcher(scope);
+        Matcher unitsMatcher = Pattern.compile("\"units\"\\s*:\\s*\"?(-?\\d+)\"?").matcher(scope);
         if (!unitsMatcher.find()) return null;
-        Matcher nanoMatcher = Pattern.compile("\\\"nano\\\"\\s*:\\s*\\\"?(-?\\d+)\\\"?").matcher(scope);
+        Matcher nanoMatcher = Pattern.compile("\"nano\"\\s*:\\s*\"?(-?\\d+)\"?").matcher(scope);
         long units = Long.parseLong(unitsMatcher.group(1));
         long nano = nanoMatcher.find() ? Long.parseLong(nanoMatcher.group(1)) : 0L;
         return units + nano / 1_000_000_000.0;
