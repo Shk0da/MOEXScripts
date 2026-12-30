@@ -261,32 +261,69 @@ public class RebalanceScanner {
         return prices[0]; // bid = best buy price
     }
 
+    static Map<String, Double> parseLastPrices(String json) {
+        Map<String, Double> result = new LinkedHashMap<>();
+        for (String p : extractNestedArray(json, "lastPrices")) {
+            Double price = extractMoney(p, "price");
+            if (price == null || price <= 0 || !Double.isFinite(price)) continue;
+            for (String key : new String[]{extractString(p, "figi"),
+                    extractString(p, "instrumentUid"), extractString(p, "uid")}) {
+                if (!key.isEmpty()) result.put(key, price);
+            }
+            String ticker = extractString(p, "ticker"), classCode = extractString(p, "classCode");
+            if (!ticker.isEmpty() && !classCode.isEmpty()) result.put(ticker + "_" + classCode, price);
+        }
+        return result;
+    }
+
     static Map<String, Double> getLastPrices(List<String> instIds) {
         if (instIds.isEmpty()) return Collections.emptyMap();
         StringBuilder sb = new StringBuilder();
         for (String id : instIds) { if (sb.length() > 0) sb.append(","); sb.append("\"").append(id).append("\""); }
         String json = post("https://invest-public-api.tbank.ru/rest/tinkoff.public.invest.api.contract.v1.MarketDataService/GetLastPrices",
             "{\"instrumentId\": [" + sb + "]}", 2, false);
-        if (json == null) return Collections.emptyMap();
-        Map<String, Double> result = new LinkedHashMap<>();
-        for (String p : extractNestedArray(json, "lastPrices")) {
-            String figi = extractString(p, "figi");
-            String uid = extractString(p, "uid");
-            Double price = extractMoney(p, "price");
-            if (price == null) continue;
-            String key = uid.isEmpty() ? figi : uid;
-            if (!key.isEmpty()) result.put(key, price);
-        }
-        return result;
+        return json == null ? Collections.emptyMap() : parseLastPrices(json);
+    }
+
+    static Double lastPriceFor(InstrumentInfo inst) {
+        String id = !inst.uid.isEmpty() ? inst.uid : (!inst.figi.isEmpty() ? inst.figi : inst.ticker + "_" + inst.classCode);
+        Map<String, Double> prices = getLastPrices(Collections.singletonList(id));
+        if (!inst.uid.isEmpty() && prices.containsKey(inst.uid)) return prices.get(inst.uid);
+        if (!inst.figi.isEmpty() && prices.containsKey(inst.figi)) return prices.get(inst.figi);
+        return prices.get(inst.ticker + "_" + inst.classCode);
     }
 
     static Double getCandlesByUid(String uid) {
+        Instant to = Instant.now(), from = to.minus(Duration.ofDays(10));
         String json = post("https://invest-public-api.tbank.ru/rest/tinkoff.public.invest.api.contract.v1.MarketDataService/GetCandles",
-            "{\"instrumentId\": \"" + uid + "\", \"interval\": \"CANDLE_INTERVAL_DAY\", \"limit\": 1}", 2, true);
+            "{\"instrumentId\": \"" + uid + "\", \"from\": \"" + from +
+            "\", \"to\": \"" + to + "\", \"interval\": \"CANDLE_INTERVAL_DAY\", \"limit\": 10}", 2, true);
         if (json == null) return null;
         List<String> candles = extractNestedArray(json, "candles");
-        if (candles.isEmpty()) return null;
-        return extractMoney(candles.get(0), "close");
+        return candles.isEmpty() ? null : extractMoney(candles.get(candles.size() - 1), "close");
+    }
+
+    static boolean quoteConsistentWithHolding(double quoted, double held) {
+        return quoted > 0 && Double.isFinite(quoted)
+            && (held <= 0 || (Double.isFinite(held) && quoted >= 0.75 * held && quoted <= 1.25 * held));
+    }
+
+    static InstrumentInfo selectX5FromSearch(List<InstrumentInfo> results, InstrumentInfo fallback) {
+        for (InstrumentInfo candidate : results) {
+            if ("X5".equalsIgnoreCase(candidate.ticker)
+                && "TQBR".equalsIgnoreCase(candidate.classCode)
+                && "TCS03A108X38".equalsIgnoreCase(candidate.figi)
+                && (candidate.isin.isEmpty() || "RU000A108X38".equalsIgnoreCase(candidate.isin))) return candidate;
+        }
+        return fallback;
+    }
+
+    static boolean wouldFundAnyBuy(double cash, double proceeds, List<RebalanceAction> targetBuys) {
+        for (RebalanceAction a : targetBuys)
+            if ("BUY".equals(a.type) && !"TMON@".equals(a.ticker)
+                && a.price > 0 && a.lot > 0 && cash + proceeds + 1e-8 >= a.price * a.lot)
+                return true;
+        return false;
     }
 
     static String postOrder(String accountId, String figi, long quantity, String direction, String ticker, String classCode, String uid) {
@@ -473,9 +510,25 @@ public class RebalanceScanner {
             }
 
             InstrumentInfo instrument = findBestInstrument(allInstruments);
+            if ("X5".equalsIgnoreCase(target.ticker))
+                instrument = selectX5FromSearch(allInstruments, instrument);
+            if ("T".equalsIgnoreCase(target.ticker)) {
+                for (TcsPortfolioPosition held : positions) {
+                    if (!held.ticker.equalsIgnoreCase("T")) continue;
+                    for (InstrumentInfo candidate : allInstruments)
+                        if (candidate.ticker.equalsIgnoreCase("T")
+                            && "TQBR".equalsIgnoreCase(candidate.classCode)
+                            && ((!held.uid.isEmpty() && held.uid.equals(candidate.uid))
+                            || (!held.figi.isEmpty() && held.figi.equals(candidate.figi)))) {
+                            instrument = candidate;
+                            break;
+                        }
+                }
+            }
             System.out.println("  " + target.ticker + ": classCode=" + instrument.classCode + ", figi=" + instrument.figi);
 
-            String instrumentId = instrument.ticker + "_" + instrument.classCode;
+            String instrumentId = ("X5".equalsIgnoreCase(target.ticker) || "T".equalsIgnoreCase(target.ticker))
+                && !instrument.uid.isEmpty() ? instrument.uid : instrument.ticker + "_" + instrument.classCode;
 
             // Get price from order book
             Double midPrice = getOrderBookAskPrice(instrumentId);
@@ -484,8 +537,7 @@ public class RebalanceScanner {
                 System.out.printf("    %s: стакан ask = %.2f руб.\n", target.ticker, midPrice);
                 price = midPrice;
             } else {
-                Map<String, Double> lastPrices = getLastPrices(Collections.singletonList(instrumentId));
-                Double fallback = lastPrices.get(instrumentId);
+                Double fallback = lastPriceFor(instrument);
                 if (fallback != null) {
                     System.out.printf("    %s: последняя цена = %.2f руб. (стакан недоступен)\n", target.ticker, fallback);
                     price = fallback;
@@ -506,6 +558,18 @@ public class RebalanceScanner {
             for (TcsPortfolioPosition p : positions) {
                 if (p.ticker.equalsIgnoreCase(target.ticker) || p.figi.equals(instrument.figi)) { pos = p; break; }
             }
+            if ("T".equalsIgnoreCase(target.ticker) && pos != null
+                && !quoteConsistentWithHolding(price, pos.curPrice)) {
+                String heldId = !pos.uid.isEmpty() ? pos.uid : pos.figi;
+                double[] verified = heldId.isEmpty() ? null : getOrderBookBestPrices(heldId);
+                if (verified != null && quoteConsistentWithHolding(verified[1], pos.curPrice)) {
+                    price = verified[1];
+                    System.out.printf("    T: проверенная цена по позиции = %.2f руб.%n", price);
+                } else {
+                    System.out.println("    [ERROR] T: котировка не соответствует позиции; покупка T запрещена");
+                    price = 0.0;
+                }
+            }
             double currentQty = pos != null ? pos.quantity : 0.0;
             double currentPriceForVal = pos != null && pos.curPrice > 0 ? pos.curPrice : price;
             double currentValue = currentQty * currentPriceForVal;
@@ -514,7 +578,7 @@ public class RebalanceScanner {
             int lot = instrument != null ? instrument.lot : 1;
             int diffQty = price > 0 ? (int)(diffValue / price / lot) : 0;
             // Если нужно купить, но целевая сумма < 1 лота — покупаем минимум 1 лот
-            if (diffQty == 0 && diffValue < 0) diffQty = -1;
+            if (diffQty == 0 && diffValue < 0 && price > 0) diffQty = -1;
 
             analyses.add(new InstrumentAnalysis(target, instrument, currentQty, price, currentValue, targetValue, diffValue, diffQty));
         }
@@ -567,7 +631,8 @@ public class RebalanceScanner {
                 int tmonMaxQty = tmonPosition != null ? (int) tmonPosition.quantity : 0;
                 int tmonSellQty = tmonBid > 0 ? Math.min(Math.max((int)(deficit / tmonBid), 1), tmonMaxQty) : 0;
                 double tmonSellAmount = tmonSellQty * tmonBid;
-                if (tmonSellQty > 0 && tmonSellAmount > 0) {
+                if (tmonSellQty > 0 && tmonSellAmount > 0
+                    && wouldFundAnyBuy(cash, tmonSellAmount, actions)) {
                     System.out.println("  [INFO] Кэша недостаточно: нужно " + fmt(totalBuyAmount) + " р., есть " + fmt(cash) + " р.");
                     System.out.println("  [INFO] Продаем " + tmonSellQty + " шт. TMON@ по bid " + fmt(tmonBid, 2) + " р.");
                     actions.add(new RebalanceAction("SELL", "TMON@", tmonFigi, tmonClassCode, tmonUid, tmonSellQty, 1, tmonBid, tmonSellAmount));
@@ -785,6 +850,11 @@ public class RebalanceScanner {
             if (a.ticker.equals("TMON@")) continue;
             double[] prices = fetchPrices(a.ticker, a.classCode);
             double ask = prices != null ? prices[1] : a.price;
+            if (("T".equals(a.ticker) && !quoteConsistentWithHolding(ask, a.price))
+                || ("X5".equals(a.ticker) && prices == null)) {
+                System.out.println("  [SKIP] " + a.ticker + ": котировка не подтверждена перед исполнением");
+                continue;
+            }
             int lot = a.lot > 0 ? a.lot : 1;
 
             double share = cash * (a.amount / totalStockWeight);
