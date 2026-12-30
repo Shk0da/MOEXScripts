@@ -61,6 +61,27 @@ public class RebalanceScannerTest {
         catch (IllegalArgumentException ex) { duplicateRejected = true; }
         check(duplicateRejected, "Duplicate tickers should fail closed");
 
+        RebalanceScanner.RebalanceTarget tTarget = new RebalanceScanner.RebalanceTarget("STOCK", "T", 5);
+        RebalanceScanner.InstrumentInfo russianT = new RebalanceScanner.InstrumentInfo(
+            "TCS80A107UL4", "T", "TQBR", "stock", "", "", "russian-uid", 1);
+        RebalanceScanner.InstrumentInfo americanT = new RebalanceScanner.InstrumentInfo(
+            "BBG000BSJK37", "T", "SPBXM", "share", "", "", "american-uid", 1);
+        RebalanceScanner.InstrumentInfo unrelatedT = new RebalanceScanner.InstrumentInfo(
+            "another", "TT", "TQBR", "share", "", "", "unrelated-uid", 1);
+        check(RebalanceScanner.findBestInstrument(Arrays.asList(americanT, russianT, unrelatedT), tTarget)
+                == russianT, "T must resolve to MOEX T-Technologies, not AT&T");
+        RebalanceScanner.InstrumentInfo enumT = new RebalanceScanner.InstrumentInfo(
+            "TCS80A107UL4", "T", "TQBR", "INSTRUMENT_TYPE_SHARE", "", "", "russian-uid", 1);
+        check(RebalanceScanner.findBestInstrument(Arrays.asList(enumT, americanT), tTarget) == enumT,
+            "T search must accept API enum type");
+        RebalanceScanner.InstrumentInfo emptyTypeT = new RebalanceScanner.InstrumentInfo(
+            "TCS80A107UL4", "T", "TQBR", "", "", "", "russian-uid", 1);
+        check(RebalanceScanner.findBestInstrument(Arrays.asList(emptyTypeT, americanT), tTarget)
+                == emptyTypeT, "T search must accept omitted type on correct venue");
+        check(RebalanceScanner.findBestInstrument(Arrays.asList(americanT, unrelatedT), tTarget) == null,
+            "Never fall back to US AT&T or an inexact ticker");
+        check(RebalanceScanner.findBestInstrument(Arrays.asList(russianT, enumT), tTarget) == null,
+            "Ambiguous Russian T results must not auto-select");
         System.out.println("RebalanceScanner regression tests PASSED");
     }
 }
