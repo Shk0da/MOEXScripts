@@ -316,7 +316,7 @@ public class RebalanceScanner {
         String json = post("https://invest-public-api.tbank.ru/rest/tinkoff.public.invest.api.contract.v1.OrdersService/PostOrder", body, 1, false);
         if (json == null) return null;
         String rejects = extractString(json, "rejectReason");
-        if (!rejects.isEmpty() && !"ORDER_STATE_UNSPECIFIED".equals(rejects)) {
+        if (!rejects.isEmpty() && !rejects.endsWith("_UNSPECIFIED")) {
             System.out.println("  [ERROR] Ордер отклонён: " + rejects);
             return null;
         }
@@ -555,7 +555,10 @@ public class RebalanceScanner {
                 System.out.println("  [INFO] Кэша достаточно (" + fmt(cash) + " р.) для покупок на " + fmt(totalBuyAmount) + " р.");
             } else {
                 double deficit = totalBuyAmount - cash;
-                int tmonMaxQty = tmonPosition != null ? (int)(tmonPosition.quantity / tmonLot) : 0;
+                // The money-market allocation is a strategic 5% target, not a fully spendable cash pool.
+                int tmonMaxQty = tmonPosition != null && tmonBid > 0
+                    ? Math.max(0, (int)Math.floor((tmonPositionValue - tmonTargetValue) / (tmonBid * tmonLot)))
+                    : 0;
                 int tmonSellQty = tmonBid > 0 ? Math.min((int)Math.ceil(deficit / (tmonBid * tmonLot) * 1.02), tmonMaxQty) : 0;
                 double tmonSellAmount = tmonSellQty * tmonLot * tmonBid;
                 if (tmonSellQty > 0 && tmonSellAmount > 0) {
@@ -627,7 +630,9 @@ public class RebalanceScanner {
 
         if (actions.isEmpty()) {
             System.out.println();
-            System.out.println("  [OK] Портфель сбалансирован. Ребалансировка не требуется.");
+            boolean incomplete = analyses.stream().anyMatch(a -> a.instrument == null || a.currentPrice <= 0);
+            if (incomplete) System.out.println("  [ERROR] Недостаточно рыночных данных — ребалансировка не рассчитана.");
+            else System.out.println("  [INFO] Торговые действия отсутствуют. Это не гарантирует точного совпадения долей.");
         } else {
             System.out.println();
             System.out.println("================================================================");
@@ -738,6 +743,10 @@ public class RebalanceScanner {
             else stocks.add(a);
         }
         double remaining = Math.max(0.0, availableCash * 0.98);
+        // Protect the cash-fund allocation before sizing stock orders.
+        int reservedTmon = tmon == null ? 0 :
+            Math.min(tmon.quantity, calcLots(remaining, tmon.price, tmon.lot));
+        remaining -= tmon == null ? 0.0 : reservedTmon * (double)tmon.lot * tmon.price;
         double total = 0.0;
         for (RebalanceAction a : stocks) total += a.quantity * (double)a.lot * a.price;
         double factor = total > remaining ? remaining / total : 1.0;
@@ -761,10 +770,10 @@ public class RebalanceScanner {
             if (lots > 0) plan.add(new RebalanceAction("BUY", a.ticker, a.figi, a.classCode, a.uid,
                 lots, a.lot, a.price, lots * a.lot * a.price));
         }
-        if (tmon != null) {
-            int lots = Math.min(tmon.quantity, calcLots(remaining, tmon.price, tmon.lot));
-            if (lots > 0) plan.add(new RebalanceAction("BUY", tmon.ticker, tmon.figi, tmon.classCode,
-                tmon.uid, lots, tmon.lot, tmon.price, lots * tmon.lot * tmon.price));
+        if (tmon != null && reservedTmon > 0) {
+            plan.add(new RebalanceAction("BUY", tmon.ticker, tmon.figi, tmon.classCode,
+                tmon.uid, reservedTmon, tmon.lot, tmon.price,
+                reservedTmon * (double)tmon.lot * tmon.price));
         }
         return plan;
     }
