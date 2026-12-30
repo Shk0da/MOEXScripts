@@ -201,7 +201,7 @@ public class RebalanceScanner {
         portfolioLoaded = false;
         portfolioValueFromApi = null;
         String json = post("https://invest-public-api.tbank.ru/rest/tinkoff.public.invest.api.contract.v1.OperationsService/GetPortfolio",
-            "{\\"accountId\\": \\"" + accountId + "\\", \\"currency\\": \\"RUB\\"}");
+            "{\"accountId\": \"" + accountId + "\", \"currency\": \"RUB\"}");
         if (json == null) return Collections.emptyList();
         portfolioLoaded = true;
         portfolioValueFromApi = extractMoney(json, "totalAmountPortfolio");
@@ -221,8 +221,8 @@ public class RebalanceScanner {
     /** Null means an API/parsing failure: trading must stop rather than treat it as zero cash. */
     static Double getWithdrawLimits(String accountId) {
         String json = post("https://invest-public-api.tbank.ru/rest/tinkoff.public.invest.api.contract.v1.OperationsService/GetWithdrawLimits",
-            "{\\"accountId\\": \\"" + accountId + "\\"}", 3, false);
-        if (json == null || !json.contains("\\"money\\"")) return null;
+            "{\"accountId\": \"" + accountId + "\"}", 3, false);
+        if (json == null || !json.contains("\"money\"")) return null;
         double free = extractCashTotal(json) - extractBlockedMargin(json);
         return Math.max(0.0, free);
     }
@@ -308,9 +308,9 @@ public class RebalanceScanner {
             (!ticker.isEmpty() && !classCode.isEmpty() ? ticker + "_" + classCode : ""));
         if (instrumentId.isEmpty() || quantity <= 0) return null;
         String orderId = UUID.randomUUID().toString();
-        String body = "{\\"accountId\\": \\"" + accountId + "\\", \\"instrumentId\\": \\"" + instrumentId +
-            "\\", \\"quantity\\": " + quantity + ", \\"direction\\": \\"" + direction +
-            "\\", \\"orderType\\": \\"ORDER_TYPE_MARKET\\", \\"orderId\\": \\"" + orderId + "\\"}";
+        String body = "{\"accountId\": \"" + accountId + "\", \"instrumentId\": \"" + instrumentId +
+            "\", \"quantity\": " + quantity + ", \"direction\": \"" + direction +
+            "\", \"orderType\": \"ORDER_TYPE_MARKET\", \"orderId\": \"" + orderId + "\"}";
         System.out.println("  [API] PostOrder: " + direction + " " + quantity + " лот(ов) x " + (ticker.isEmpty() ? figi : ticker));
         // No automatic retry for uncertain trading POST results (duplicate execution risk).
         String json = post("https://invest-public-api.tbank.ru/rest/tinkoff.public.invest.api.contract.v1.OrdersService/PostOrder", body, 1, false);
