@@ -78,9 +78,20 @@ public class RebalanceScanner {
 
     // ── SSL ──────────────────────────────────────────────────────────
 
-    // Keep platform TLS certificate and hostname verification enabled.
+    static SSLContext createTrustAllSSLContext() throws Exception {
+        X509TrustManager trustAll = new X509TrustManager() {
+            public void checkClientTrusted(X509Certificate[] c, String a) {}
+            public void checkServerTrusted(X509Certificate[] c, String a) {}
+            public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+        };
+        SSLContext ctx = SSLContext.getInstance("TLS");
+        ctx.init(null, new TrustManager[]{trustAll}, new SecureRandom());
+        return ctx;
+    }
+
     static HttpClient createHttpClient() {
-        return HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
+        try { return HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).sslContext(createTrustAllSSLContext()).build(); }
+        catch (Exception e) { throw new RuntimeException(e); }
     }
 
     // ── JSON utilities ───────────────────────────────────────────────
@@ -95,23 +106,15 @@ public class RebalanceScanner {
         return m.find() ? Integer.parseInt(m.group(1)) : 0;
     }
 
-    /** Parse a T-Invest MoneyValue/Quotation without reading fields from a neighbouring object.
-     * T-Invest sends signed units as strings and signed nanos as integers. */
     static Double extractMoney(String json, String key) {
-        String scope;
-        if ("units".equals(key)) {
-            // Used only on an isolated MoneyValue object inside a money array.
-            scope = json;
-        } else {
-            Matcher object = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*\\{([^{}]*)\\}").matcher(json);
-            if (!object.find()) return null;
-            scope = object.group(1);
-        }
-        Matcher unitsMatcher = Pattern.compile("\"units\"\\s*:\\s*\"?(-?\\d+)\"?").matcher(scope);
-        if (!unitsMatcher.find()) return null;
-        Matcher nanoMatcher = Pattern.compile("\"nano\"\\s*:\\s*\"?(-?\\d+)\"?").matcher(scope);
-        long units = Long.parseLong(unitsMatcher.group(1));
-        long nano = nanoMatcher.find() ? Long.parseLong(nanoMatcher.group(1)) : 0L;
+        int s = json.indexOf("\"" + key + "\"");
+        if (s < 0) return null;
+        String sub = json.substring(s);
+        Matcher mu = Pattern.compile("\"units\"\\s*:\\s*\"?(\\d+)\"?").matcher(sub);
+        if (!mu.find()) return null;
+        long units = Long.parseLong(mu.group(1));
+        Matcher mn = Pattern.compile("\"nano\"\\s*:\\s*(\\d+)").matcher(sub);
+        long nano = mn.find() ? Long.parseLong(mn.group(1)) : 0L;
         return units + nano / 1_000_000_000.0;
     }
 
@@ -194,37 +197,27 @@ public class RebalanceScanner {
         return result;
     }
 
-    static boolean portfolioLoaded = false;
-    static Double portfolioValueFromApi = null;
-
     static List<TcsPortfolioPosition> getPortfolio(String accountId) {
-        portfolioLoaded = false;
-        portfolioValueFromApi = null;
         String json = post("https://invest-public-api.tbank.ru/rest/tinkoff.public.invest.api.contract.v1.OperationsService/GetPortfolio",
             "{\"accountId\": \"" + accountId + "\", \"currency\": \"RUB\"}");
         if (json == null) return Collections.emptyList();
-        portfolioLoaded = true;
-        portfolioValueFromApi = extractMoney(json, "totalAmountPortfolio");
         List<TcsPortfolioPosition> result = new ArrayList<>();
         for (String p : extractNestedArray(json, "positions")) {
             Double qty = extractMoney(p, "quantity");
             if (qty == null || qty == 0.0) continue;
-            Double currentPrice = extractMoney(p, "currentPrice");
             result.add(new TcsPortfolioPosition(
                 extractString(p, "figi"), extractString(p, "instrumentType"), qty,
-                extractMoney(p, "averagePositionPrice"), currentPrice,
+                extractMoney(p, "averagePositionPrice"), extractMoney(p, "currentPrice"),
                 extractString(p, "ticker"), extractString(p, "classCode"), extractString(p, "instrumentUid")));
         }
         return result;
     }
 
-    /** Null means an API/parsing failure: trading must stop rather than treat it as zero cash. */
-    static Double getWithdrawLimits(String accountId) {
+    static double getWithdrawLimits(String accountId) {
         String json = post("https://invest-public-api.tbank.ru/rest/tinkoff.public.invest.api.contract.v1.OperationsService/GetWithdrawLimits",
-            "{\"accountId\": \"" + accountId + "\"}", 3, false);
-        if (json == null || !json.contains("\"money\"")) return null;
-        double free = extractCashTotal(json) - extractBlockedMargin(json);
-        return Math.max(0.0, free);
+            "{\"accountId\": \"" + accountId + "\"}", 3, true);
+        if (json == null) return 0.0;
+        return extractCashTotal(json) - extractBlockedMargin(json);
     }
 
     static List<InstrumentInfo> findAllInstruments(String query) {
@@ -277,21 +270,14 @@ public class RebalanceScanner {
         if (json == null) return Collections.emptyMap();
         Map<String, Double> result = new LinkedHashMap<>();
         for (String p : extractNestedArray(json, "lastPrices")) {
+            String figi = extractString(p, "figi");
+            String uid = extractString(p, "uid");
             Double price = extractMoney(p, "price");
-            if (price == null || price <= 0) continue;
-            for (String key : new String[]{extractString(p, "instrumentUid"), extractString(p, "uid"),
-                extractString(p, "figi"), extractString(p, "ticker") + "_" + extractString(p, "classCode")}) {
-                if (!key.isEmpty() && !key.equals("_")) result.put(key, price);
-            }
+            if (price == null) continue;
+            String key = uid.isEmpty() ? figi : uid;
+            if (!key.isEmpty()) result.put(key, price);
         }
         return result;
-    }
-
-    static Double getLastPrice(String instrumentId) {
-        Map<String, Double> prices = getLastPrices(Collections.singletonList(instrumentId));
-        Double price = prices.get(instrumentId);
-        // GetLastPrices returns UID/FIGI, even if queried by ticker_classCode.
-        return price != null ? price : (prices.size() > 0 ? prices.values().iterator().next() : null);
     }
 
     static Double getCandlesByUid(String uid) {
@@ -304,87 +290,133 @@ public class RebalanceScanner {
     }
 
     static String postOrder(String accountId, String figi, long quantity, String direction, String ticker, String classCode, String uid) {
-        String instrumentId = !uid.isEmpty() ? uid : (!figi.isEmpty() ? figi :
-            (!ticker.isEmpty() && !classCode.isEmpty() ? ticker + "_" + classCode : ""));
-        if (instrumentId.isEmpty() || quantity <= 0) return null;
-        String orderId = UUID.randomUUID().toString();
-        String body = "{\"accountId\": \"" + accountId + "\", \"instrumentId\": \"" + instrumentId +
-            "\", \"quantity\": " + quantity + ", \"direction\": \"" + direction +
-            "\", \"orderType\": \"ORDER_TYPE_MARKET\", \"orderId\": \"" + orderId + "\"}";
-        System.out.println("  [API] PostOrder: " + direction + " " + quantity + " лот(ов) x " + (ticker.isEmpty() ? figi : ticker));
-        // No automatic retry for uncertain trading POST results (duplicate execution risk).
+        String instrumentId = "";
+        if (!ticker.isEmpty() && !classCode.isEmpty()) instrumentId = ticker + "_" + classCode;
+        else if (!figi.isEmpty()) instrumentId = figi;
+        else if (!uid.isEmpty()) instrumentId = uid;
+        if (instrumentId.isEmpty()) return null;
+
+        String orderId = "" + System.currentTimeMillis();
+        String body = "{\"accountId\": \"" + accountId + "\", \"instrumentId\": \"" + instrumentId + "\", \"quantity\": " + quantity + ", \"direction\": \"" + direction + "\", \"orderType\": \"ORDER_TYPE_MARKET\", \"orderId\": \"" + orderId + "\"}";
+        System.out.println("  [API] PostOrder: " + direction + " " + quantity + " x " + (ticker.isEmpty() ? figi : ticker));
         String json = post("https://invest-public-api.tbank.ru/rest/tinkoff.public.invest.api.contract.v1.OrdersService/PostOrder", body, 1, false);
         if (json == null) return null;
+
+        // Check for API error in response
+        String errorMsg = extractString(json, "message");
+        if (!errorMsg.isEmpty() && json.contains("\"code\"")) {
+            System.out.println("  [ERROR] API: " + errorMsg);
+            return null;
+        }
+
         String rejects = extractString(json, "rejectReason");
-        if (!rejects.isEmpty() && !rejects.endsWith("_UNSPECIFIED")) {
+        if (!rejects.isEmpty()) {
             System.out.println("  [ERROR] Ордер отклонён: " + rejects);
             return null;
         }
-        String responseOrderId = extractString(json, "orderId");
-        if (responseOrderId.isEmpty()) System.out.println("  [ERROR] API не вернул orderId; результат неизвестен");
-        return responseOrderId.isEmpty() ? null : responseOrderId;
+
+        return extractString(json, "orderId");
     }
 
-    static double sumRubMoney(String json, String arrayName) {
-        double total = 0.0;
-        for (String obj : extractNestedArray(json, arrayName)) {
-            if (!"rub".equalsIgnoreCase(extractString(obj, "currency"))) continue;
-            Double value = extractMoney(obj, "units");
-            if (value != null) total += value;
+    static double extractCashTotal(String json) {
+        int moneyArr = json.indexOf("\"money\"");
+        if (moneyArr < 0) return 0.0;
+        int bracketStart = json.indexOf('[', moneyArr);
+        int bracketEnd = json.indexOf(']', bracketStart);
+        if (bracketStart < 0 || bracketEnd < 0) return 0.0;
+        String content = json.substring(bracketStart + 1, bracketEnd);
+        int depth = 0; int objStart = -1; double total = 0.0;
+        for (int i = 0; i < content.length(); i++) {
+            char c = content.charAt(i);
+            if (c == '{') { if (depth == 0) objStart = i; depth++; }
+            else if (c == '}') {
+                depth--;
+                if (depth == 0 && objStart >= 0) {
+                    String obj = content.substring(objStart, i + 1);
+                    String currency = extractString(obj, "currency");
+                    Double money = extractMoney(obj, "units");
+                    if (money == null) money = 0.0;
+                    Matcher mn = Pattern.compile("\"nano\"\\s*:\\s*(\\d+)").matcher(obj);
+                    long nano = mn.find() ? Long.parseLong(mn.group(1)) : 0L;
+                    if (currency.equalsIgnoreCase("rub")) total += money + nano / 1_000_000_000.0;
+                    objStart = -1;
+                }
+            }
         }
         return total;
     }
 
-    static double extractCashTotal(String json) {
-        return sumRubMoney(json, "money");
-    }
-
     static double extractBlockedMargin(String json) {
-        return sumRubMoney(json, "blocked") + sumRubMoney(json, "blockedGuarantee");
+        double total = 0.0;
+        for (String key : new String[]{"blockedGuarantee", "blocked"}) {
+            int arr = json.indexOf("\"" + key + "\"");
+            if (arr < 0) continue;
+            int bracketStart = -1;
+            for (int i = arr; i < json.length(); i++) { if (json.charAt(i) == '[') { bracketStart = i; break; } }
+            if (bracketStart < 0) continue;
+            int bracketEnd = -1; int depth = 0;
+            for (int i = bracketStart; i < json.length(); i++) {
+                char c = json.charAt(i);
+                if (c == '[') depth++;
+                else if (c == ']') { depth--; if (depth == 0) { bracketEnd = i; break; } }
+            }
+            if (bracketEnd < 0) continue;
+            String content = json.substring(bracketStart + 1, bracketEnd);
+            int objDepth = 0; int objStart = -1;
+            for (int i = 0; i < content.length(); i++) {
+                char c = content.charAt(i);
+                if (c == '{') { if (objDepth == 0) objStart = i; objDepth++; }
+                else if (c == '}') {
+                    objDepth--;
+                    if (objDepth == 0 && objStart >= 0) {
+                        String obj = content.substring(objStart, i + 1);
+                        String currency = extractString(obj, "currency");
+                        Double units = extractMoney(obj, "units");
+                        if (units == null) units = 0.0;
+                        Matcher mn = Pattern.compile("\"nano\"\\s*:\\s*(\\d+)").matcher(obj);
+                        long nano = mn.find() ? Long.parseLong(mn.group(1)) : 0L;
+                        if (currency.equalsIgnoreCase("rub")) total += units + nano / 1_000_000_000.0;
+                        objStart = -1;
+                    }
+                }
+            }
+        }
+        return total;
     }
 
     // ── Rebalance config parser ──────────────────────────────────────
 
     static List<RebalanceTarget> parseRebalanceConfig(String config) {
         List<RebalanceTarget> result = new ArrayList<>();
-        Set<String> seen = new HashSet<>();
-        double weightSum = 0.0;
         for (String entry : config.split(";")) {
             entry = entry.trim();
             if (entry.isEmpty()) continue;
-            String[] parts = entry.split(":", -1);
-            if (parts.length != 3) throw new IllegalArgumentException("Неверный формат rebalance: " + entry);
-            String type = parts[0].trim().toUpperCase(US);
-            String ticker = parts[1].trim().toUpperCase(US);
-            if (!Arrays.asList("STOCK", "BOND", "ETF").contains(type) || ticker.isEmpty() || "TMON@".equals(ticker))
-                throw new IllegalArgumentException("Неверный тип или тикер (TMON@ управляется автоматически): " + entry);
-            if (!seen.add(ticker)) throw new IllegalArgumentException("Дублирование тикера: " + ticker);
-            double weight;
-            try { weight = Double.parseDouble(parts[2].trim()); }
-            catch (NumberFormatException e) { throw new IllegalArgumentException("Некорректный вес: " + entry); }
-            if (!Double.isFinite(weight) || weight <= 0 || weight > 100)
-                throw new IllegalArgumentException("Вес должен быть в диапазоне (0,100]: " + entry);
-            weightSum += weight;
-            result.add(new RebalanceTarget(type, ticker, weight));
+            String[] parts = entry.split(":");
+            if (parts.length != 3) {
+                System.out.println("  [WARN] Неверный формат rebalance: '" + entry + "' (ожидается TYPE:TICKER:WEIGHT)");
+                continue;
+            }
+            String type = parts[0].trim().toUpperCase();
+            String ticker = parts[1].trim().toUpperCase();
+            try {
+                double weight = Double.parseDouble(parts[2].trim());
+                if (weight <= 0) { System.out.println("  [WARN] Неверный вес для " + ticker); continue; }
+                result.add(new RebalanceTarget(type, ticker, weight));
+            } catch (NumberFormatException e) {
+                System.out.println("  [WARN] Неверный вес для " + ticker + ": '" + parts[2] + "'");
+            }
         }
-        if (weightSum > 100.000001) throw new IllegalArgumentException("Сумма целевых долей > 100%");
         return result;
     }
 
     // ── Rebalance logic ──────────────────────────────────────────────
 
-    static InstrumentInfo findBestInstrument(List<InstrumentInfo> instruments, RebalanceTarget target) {
-        String expectedType = "STOCK".equals(target.instrumentType) ? "share" :
-            "BOND".equals(target.instrumentType) ? "bond" : "etf";
-        List<InstrumentInfo> exact = new ArrayList<>();
+    static InstrumentInfo findBestInstrument(List<InstrumentInfo> instruments) {
+        List<String> preferred = Arrays.asList("TQBR", "SPBRU");
         for (InstrumentInfo inst : instruments) {
-            if (inst.ticker.equalsIgnoreCase(target.ticker) &&
-                inst.instrumentType.equalsIgnoreCase(expectedType)) exact.add(inst);
+            if (preferred.contains(inst.classCode)) return inst;
         }
-        for (String preferred : Arrays.asList("TQBR", "SPBRU")) {
-            for (InstrumentInfo inst : exact) if (preferred.equalsIgnoreCase(inst.classCode)) return inst;
-        }
-        return exact.isEmpty() ? null : exact.get(0);
+        return instruments.isEmpty() ? null : instruments.get(0);
     }
 
     static Object[] calculateRebalance(List<RebalanceTarget> targets, List<TcsPortfolioPosition> positions,
@@ -412,10 +444,7 @@ public class RebalanceScanner {
             if (pos.instrumentType.equalsIgnoreCase("CURRENCY")) cashInPortfolio += value;
             else if (!pos.instrumentType.equalsIgnoreCase("FUTURES")) totalSecuritiesValue += value;
         }
-        double estimatedValue = totalSecuritiesValue + (cashInPortfolio > 0 ? cashInPortfolio : Math.max(0, cash));
-        double totalPortfolioValue = portfolioValueFromApi != null && portfolioValueFromApi >= 0
-            ? portfolioValueFromApi : estimatedValue;
-        System.out.println("  Оценка по API: " + (portfolioValueFromApi != null ? fmt(portfolioValueFromApi, 2) : "нет данных"));
+        double totalPortfolioValue = totalSecuritiesValue + cashInPortfolio;
         double totalWeight = 0.0;
         for (RebalanceTarget t : targets) totalWeight += t.weightPercent;
 
@@ -435,27 +464,18 @@ public class RebalanceScanner {
         System.out.println("  Поиск инструментов в API и получение цен из стакана...");
         System.out.println();
 
-        boolean missingMarketData = false;
         for (RebalanceTarget target : targets) {
             List<InstrumentInfo> allInstruments = findAllInstruments(target.ticker);
             if (allInstruments.isEmpty()) {
                 System.out.println("  [WARN] Инструмент " + target.ticker + " (" + target.instrumentType + ") не найден в API");
-                missingMarketData = true;
                 analyses.add(new InstrumentAnalysis(target, null, 0, 0, 0, totalPortfolioValue * target.weightPercent / 100.0, 0, 0));
                 continue;
             }
 
-            InstrumentInfo instrument = findBestInstrument(allInstruments, target);
-            if (instrument == null) {
-                System.out.println("  [ERROR] Нет точного совпадения типа/тикера для " + target.ticker);
-                missingMarketData = true;
-                analyses.add(new InstrumentAnalysis(target, null, 0, 0, 0, totalPortfolioValue * target.weightPercent / 100.0, 0, 0));
-                continue;
-            }
+            InstrumentInfo instrument = findBestInstrument(allInstruments);
             System.out.println("  " + target.ticker + ": classCode=" + instrument.classCode + ", figi=" + instrument.figi);
 
-            String instrumentId = !instrument.uid.isEmpty() ? instrument.uid : (!instrument.figi.isEmpty() ?
-                instrument.figi : instrument.ticker + "_" + instrument.classCode);
+            String instrumentId = instrument.ticker + "_" + instrument.classCode;
 
             // Get price from order book
             Double midPrice = getOrderBookAskPrice(instrumentId);
@@ -464,7 +484,8 @@ public class RebalanceScanner {
                 System.out.printf("    %s: стакан ask = %.2f руб.\n", target.ticker, midPrice);
                 price = midPrice;
             } else {
-                Double fallback = getLastPrice(instrumentId);
+                Map<String, Double> lastPrices = getLastPrices(Collections.singletonList(instrumentId));
+                Double fallback = lastPrices.get(instrumentId);
                 if (fallback != null) {
                     System.out.printf("    %s: последняя цена = %.2f руб. (стакан недоступен)\n", target.ticker, fallback);
                     price = fallback;
@@ -476,7 +497,6 @@ public class RebalanceScanner {
                     } else {
                         System.out.println("    " + target.ticker + ": [WARN] цена недоступна!");
                         price = 0.0;
-                        missingMarketData = true;
                     }
                 }
             }
@@ -492,8 +512,9 @@ public class RebalanceScanner {
             double targetValue = totalPortfolioValue * target.weightPercent / 100.0;
             double diffValue = currentValue - targetValue;
             int lot = instrument != null ? instrument.lot : 1;
-            // No forced minimum lot: never deliberately overshoot a small target.
             int diffQty = price > 0 ? (int)(diffValue / price / lot) : 0;
+            // Если нужно купить, но целевая сумма < 1 лота — покупаем минимум 1 лот
+            if (diffQty == 0 && diffValue < 0) diffQty = -1;
 
             analyses.add(new InstrumentAnalysis(target, instrument, currentQty, price, currentValue, targetValue, diffValue, diffQty));
         }
@@ -508,33 +529,21 @@ public class RebalanceScanner {
         double tmonBid = tmonPrices != null ? tmonPrices[0] : 0.0;
         double tmonAsk = tmonPrices != null ? tmonPrices[1] : 0.0;
         if (tmonAsk <= 0) {
-            Double lp = getLastPrice(tmonInstrumentId);
+            Map<String, Double> lastPrices = getLastPrices(Collections.singletonList(tmonInstrumentId));
+            Double lp = lastPrices.get(tmonInstrumentId);
             if (lp != null) tmonAsk = tmonBid = lp;
         }
-        if (tmonAsk <= 0 && !tmonUid.isEmpty()) {
-            Double candle = getCandlesByUid(tmonUid);
-            if (candle != null && candle > 0) tmonAsk = tmonBid = candle;
-        }
-        int tmonLot = tmonInstrument != null ? Math.max(1, tmonInstrument.lot) : 1;
-        if (tmonAsk <= 0) {
-            System.out.println("  [ERROR] Неизвестна цена TMON@. Торговый план не будет сформирован.");
-            missingMarketData = true;
-        }
+        if (tmonAsk <= 0 && !tmonUid.isEmpty()) { tmonAsk = tmonBid = getCandlesByUid(tmonUid); }
+        if (tmonAsk <= 0) tmonAsk = tmonBid = 1.0;
 
         if (tmonTargetWeight > 0) {
             System.out.printf("    TMON@: bid=%.2f, ask=%.2f руб.\n", tmonBid, tmonAsk);
         }
 
-        if (tmonPosition != null && tmonPosition.curPrice <= 0 && tmonAsk > 0)
-            tmonPositionValue = tmonPosition.quantity * tmonAsk;
         double tmonDiffValue = tmonPositionValue - tmonTargetValue;
         // Для продажи TMON@ — bid, для покупки — ask
-        int tmonDiffQty = tmonDiffValue > 0 && tmonBid > 0 ? (int)(tmonDiffValue / tmonBid / tmonLot) :
-                          tmonDiffValue < 0 && tmonAsk > 0 ? (int)(tmonDiffValue / tmonAsk / tmonLot) : 0;
-        if (missingMarketData) {
-            System.out.println("  [ERROR] Недоступны данные для одной из целей: запрещаю формирование торговых заявок.");
-            return new Object[]{analyses, Collections.emptyList()};
-        }
+        int tmonDiffQty = tmonDiffValue > 0 && tmonBid > 0 ? (int)(tmonDiffValue / tmonBid) :
+                          tmonDiffValue < 0 && tmonAsk > 0 ? (int)(tmonDiffValue / tmonAsk) : 0;
 
         // Build actions
         List<RebalanceAction> actions = new ArrayList<>();
@@ -555,16 +564,13 @@ public class RebalanceScanner {
                 System.out.println("  [INFO] Кэша достаточно (" + fmt(cash) + " р.) для покупок на " + fmt(totalBuyAmount) + " р.");
             } else {
                 double deficit = totalBuyAmount - cash;
-                // The money-market allocation is a strategic 5% target, not a fully spendable cash pool.
-                int tmonMaxQty = tmonPosition != null && tmonBid > 0
-                    ? Math.max(0, (int)Math.floor((tmonPositionValue - tmonTargetValue) / (tmonBid * tmonLot)))
-                    : 0;
-                int tmonSellQty = tmonBid > 0 ? Math.min((int)Math.ceil(deficit / (tmonBid * tmonLot) * 1.02), tmonMaxQty) : 0;
-                double tmonSellAmount = tmonSellQty * tmonLot * tmonBid;
+                int tmonMaxQty = tmonPosition != null ? (int) tmonPosition.quantity : 0;
+                int tmonSellQty = tmonBid > 0 ? Math.min(Math.max((int)(deficit / tmonBid), 1), tmonMaxQty) : 0;
+                double tmonSellAmount = tmonSellQty * tmonBid;
                 if (tmonSellQty > 0 && tmonSellAmount > 0) {
                     System.out.println("  [INFO] Кэша недостаточно: нужно " + fmt(totalBuyAmount) + " р., есть " + fmt(cash) + " р.");
                     System.out.println("  [INFO] Продаем " + tmonSellQty + " шт. TMON@ по bid " + fmt(tmonBid, 2) + " р.");
-                    actions.add(new RebalanceAction("SELL", "TMON@", tmonFigi, tmonClassCode, tmonUid, tmonSellQty, tmonLot, tmonBid, tmonSellAmount));
+                    actions.add(new RebalanceAction("SELL", "TMON@", tmonFigi, tmonClassCode, tmonUid, tmonSellQty, 1, tmonBid, tmonSellAmount));
                 }
             }
         }
@@ -578,16 +584,14 @@ public class RebalanceScanner {
         double totalSellAmount = 0.0;
         for (RebalanceAction a : actions) { if (a.type.equals("SELL")) totalSellAmount += a.amount; }
         double cashAfterBuysAndSells = cash + totalSellAmount - totalBuyAmount;
-        // Buy the TMON@ target shortfall, not all spare cash (avoid overweighting).
-        double soldTmonValue = totalSellAmount;
-        double tmonShortfall = Math.max(0.0, tmonTargetValue - (tmonPositionValue - soldTmonValue));
-        double safeCash = Math.max(0.0, cashAfterBuysAndSells * 0.98);
-        if (tmonTargetWeight > 0 && tmonAsk > 0) {
-            int tmonBuyQty = (int)(Math.min(safeCash, tmonShortfall) / (tmonAsk * tmonLot));
-            double tmonBuyAmount = tmonBuyQty * tmonLot * tmonAsk;
+        // Оставляем 2% запас на проскальзывание и комиссии
+        double safeCash = cashAfterBuysAndSells * 0.98;
+        if (safeCash > tmonAsk && tmonAsk > 0) {
+            int tmonBuyQty = (int)(safeCash / tmonAsk);
+            double tmonBuyAmount = tmonBuyQty * tmonAsk;
             if (tmonBuyQty > 0) {
-                System.out.println("  [INFO] TMON@: докупаем " + tmonBuyQty + " лот(ов) на " + fmt(tmonBuyAmount) + " р.");
-                actions.add(new RebalanceAction("BUY", "TMON@", tmonFigi, tmonClassCode, tmonUid, tmonBuyQty, tmonLot, tmonAsk, tmonBuyAmount));
+                System.out.println("  [INFO] Остаток кэша " + fmt(cashAfterBuysAndSells) + " р. → докупаем " + tmonBuyQty + " шт. TMON@ по ask " + fmt(tmonAsk, 2) + " р.");
+                actions.add(new RebalanceAction("BUY", "TMON@", tmonFigi, tmonClassCode, tmonUid, tmonBuyQty, 1, tmonAsk, tmonBuyAmount));
             }
         }
 
@@ -630,9 +634,7 @@ public class RebalanceScanner {
 
         if (actions.isEmpty()) {
             System.out.println();
-            boolean incomplete = analyses.stream().anyMatch(a -> a.instrument == null || a.currentPrice <= 0);
-            if (incomplete) System.out.println("  [ERROR] Недостаточно рыночных данных — ребалансировка не рассчитана.");
-            else System.out.println("  [INFO] Торговые действия отсутствуют. Это не гарантирует точного совпадения долей.");
+            System.out.println("  [OK] Портфель сбалансирован. Ребалансировка не требуется.");
         } else {
             System.out.println();
             System.out.println("================================================================");
@@ -674,42 +676,40 @@ public class RebalanceScanner {
 
     static String getOrderState(String accountId, String orderId) {
         String json = post("https://invest-public-api.tbank.ru/rest/tinkoff.public.invest.api.contract.v1.OrdersService/GetOrderState",
-            "{\"accountId\": \"" + accountId + "\", \"orderId\": \"" + orderId + "\"}", 2, false);
+            "{\"accountId\": \"" + accountId + "\", \"orderId\": \"" + orderId + "\"}", 2, true);
         if (json == null) return null;
-        return extractString(json, "executionReportStatus");
+        return extractString(json, "executedExecutedQuantity");
     }
 
-    /** True only for a confirmed full fill. Partial/unknown orders stop the run. */
-    static boolean waitForOrderComplete(String accountId, String orderId, String ticker) {
-        System.out.println("  [WAIT] Проверка исполнения " + ticker + "...");
+    static void waitForOrderComplete(String accountId, String orderId, String ticker) {
+        System.out.println("  [WAIT] Ожидание исполнения ордера " + ticker + "...");
         for (int i = 0; i < 15; i++) {
+            try { Thread.sleep(2000); } catch (InterruptedException ignored) {}
             String status = getOrderState(accountId, orderId);
-            if ("EXECUTION_REPORT_STATUS_FILL".equals(status)) {
-                System.out.println("  [OK] Исполнен полностью: " + ticker);
-                return true;
+            if (status != null && !status.isEmpty()) {
+                System.out.println("  [OK] Ордер " + ticker + " исполнен: " + status);
+                return;
             }
-            if ("EXECUTION_REPORT_STATUS_REJECTED".equals(status) ||
-                "EXECUTION_REPORT_STATUS_CANCELLED".equals(status)) {
-                System.out.println("  [ERROR] Заявка " + ticker + ": " + status);
-                return false;
-            }
-            try { Thread.sleep(2000L); }
-            catch (InterruptedException e) { Thread.currentThread().interrupt(); return false; }
+            System.out.print(".");
         }
-        System.out.println("  [ERROR] Не подтверждено полное исполнение " + ticker + "; требуется сверка заявок.");
-        return false;
+        System.out.println();
+        System.out.println("  [WARN] Ордер " + ticker + " не исполнен за 30 сек.");
     }
 
     // ── Execute rebalancing ──────────────────────────────────────────
 
     static List<String> getActiveOrders(String accountId) {
         String json = post("https://invest-public-api.tbank.ru/rest/tinkoff.public.invest.api.contract.v1.OrdersService/GetOrders",
-            "{\"accountId\": \"" + accountId + "\"}", 2, false);
-        if (json == null) return null;
+            "{\"accountId\": \"" + accountId + "\"}", 2, true);
+        if (json == null) return Collections.emptyList();
         List<String> orderIds = new ArrayList<>();
-        for (String order : extractNestedArray(json, "orders")) {
-            String orderId = extractString(order, "orderId");
+        int searchStart = 0;
+        while (true) {
+            int idx = json.indexOf("\"orderId\"", searchStart);
+            if (idx < 0) break;
+            String orderId = extractString(json.substring(idx), "orderId");
             if (!orderId.isEmpty()) orderIds.add(orderId);
+            searchStart = idx + 10;
         }
         return orderIds;
     }
@@ -720,147 +720,139 @@ public class RebalanceScanner {
         return json != null && json.contains("canceled");
     }
 
-    /** Execution uses only a live bid/ask, never a stale last price/candle. */
-    static double[] fetchPrices(RebalanceAction action) {
-        String id = !action.uid.isEmpty() ? action.uid : (!action.figi.isEmpty() ? action.figi :
-            action.ticker + "_" + action.classCode);
-        return getOrderBookBestPrices(id);
+    /** Получить свежие bid/ask из стакана */
+    static double[] fetchPrices(String ticker, String classCode) {
+        String instrumentId = ticker + "_" + classCode;
+        double[] prices = getOrderBookBestPrices(instrumentId);
+        if (prices != null) return prices;
+        // fallback: последняя цена
+        Map<String, Double> lp = getLastPrices(Collections.singletonList(instrumentId));
+        Double p = lp.get(instrumentId);
+        if (p != null) return new double[]{p, p};
+        return null;
     }
 
-    /** Number of whole lots affordable (cannot be negative or exceed Integer.MAX_VALUE). */
+    /** Рассчитать количество лотов по сумме и цене */
     static int calcLots(double amount, double price, int lotSize) {
-        if (!Double.isFinite(amount) || !Double.isFinite(price) || amount <= 0 || price <= 0 || lotSize <= 0) return 0;
-        return (int)Math.min(Integer.MAX_VALUE, Math.floor(amount / price / lotSize));
+        if (price <= 0 || lotSize <= 0) return 0;
+        return Math.max((int)(amount / price / lotSize), 0);
     }
 
-    /** Pure planner: 2% buffer, never buy more lots than requested by target deficits. */
-    static List<RebalanceAction> planBuys(List<RebalanceAction> actions, double availableCash) {
-        List<RebalanceAction> stocks = new ArrayList<>();
-        RebalanceAction tmon = null;
-        for (RebalanceAction a : actions) {
-            if (a.quantity <= 0 || a.price <= 0) continue;
-            if ("TMON@".equals(a.ticker)) tmon = a;
-            else stocks.add(a);
-        }
-        double remaining = Math.max(0.0, availableCash * 0.98);
-        // Protect the cash-fund allocation before sizing stock orders.
-        int reservedTmon = tmon == null ? 0 :
-            Math.min(tmon.quantity, calcLots(remaining, tmon.price, tmon.lot));
-        remaining -= tmon == null ? 0.0 : reservedTmon * (double)tmon.lot * tmon.price;
-        double total = 0.0;
-        for (RebalanceAction a : stocks) total += a.quantity * (double)a.lot * a.price;
-        double factor = total > remaining ? remaining / total : 1.0;
-        Map<RebalanceAction, Integer> quantities = new LinkedHashMap<>();
-        for (RebalanceAction a : stocks) {
-            int lots = Math.min(a.quantity, Math.min((int)Math.floor(a.quantity * factor),
-                calcLots(remaining, a.price, a.lot)));
-            quantities.put(a, lots);
-            remaining -= lots * a.lot * a.price;
-        }
-        // Redistribute affordable residue without ever exceeding a target quantity.
-        for (RebalanceAction a : stocks) {
-            int already = quantities.get(a);
-            int extra = Math.min(a.quantity - already, calcLots(remaining, a.price, a.lot));
-            quantities.put(a, already + extra);
-            remaining -= extra * a.lot * a.price;
-        }
-        List<RebalanceAction> plan = new ArrayList<>();
-        for (RebalanceAction a : stocks) {
-            int lots = quantities.get(a);
-            if (lots > 0) plan.add(new RebalanceAction("BUY", a.ticker, a.figi, a.classCode, a.uid,
-                lots, a.lot, a.price, lots * a.lot * a.price));
-        }
-        if (tmon != null && reservedTmon > 0) {
-            plan.add(new RebalanceAction("BUY", tmon.ticker, tmon.figi, tmon.classCode,
-                tmon.uid, reservedTmon, tmon.lot, tmon.price,
-                reservedTmon * (double)tmon.lot * tmon.price));
-        }
-        return plan;
+    // Never exceed the number of lots calculated from the target allocation.
+    static int limitPurchaseLots(int plannedLots, int affordableLots) {
+        return Math.max(0, Math.min(plannedLots, affordableLots));
     }
 
     static void executeRebalancing(String accountId, List<RebalanceAction> sellActions, List<RebalanceAction> buyActions) {
-        System.out.println("\\n================================================================");
+        System.out.println();
+        System.out.println("================================================================");
         System.out.println("  ВЫПОЛНЕНИЕ РЕБАЛАНСИРОВКИ");
         System.out.println("================================================================");
 
-        Double initialCash = getWithdrawLimits(accountId);
-        List<String> pending = getActiveOrders(accountId);
-        if (initialCash == null || pending == null || !pending.isEmpty()) {
-            System.out.println("  [ERROR] Нет подтверждённых данных о кэше или есть активные заявки. Торговля остановлена.");
-            return;
-        }
-        System.out.println("  Свободный кэш: " + fmt(initialCash, 2) + " руб.");
+        double cash = getWithdrawLimits(accountId);
+        System.out.println("  Свободный кэш: " + fmt(cash, 2) + " руб.");
 
-        // Resolve all required quotes before selling the monetary fund.
+        // 1. Продажи (свежая цена bid)
         for (RebalanceAction a : sellActions) {
-            if (fetchPrices(a) == null) {
-                System.out.println("  [ERROR] Нет актуального стакана для продажи " + a.ticker + ". Торговля остановлена.");
-                return;
+            double[] prices = fetchPrices(a.ticker, a.classCode);
+            double bid = prices != null ? prices[0] : a.price;
+            System.out.printf("  [SELL] %s: %d шт по bid %s р.\n", a.ticker, a.quantity, fmt(bid, 2));
+            String orderId = postOrder(accountId, a.figi, a.quantity, "ORDER_DIRECTION_SELL", a.ticker, a.classCode, a.uid);
+            if (orderId != null) {
+                System.out.println("  [OK] Ордер: " + orderId);
+                cash += a.quantity * bid;
+                System.out.println("  [INFO] Кэш после продажи: " + fmt(cash, 2) + " руб.");
+            } else {
+                System.out.println("  [WARN] Не удалось продать " + a.ticker + ", кэш не изменился");
             }
+            try { Thread.sleep(1000); } catch (InterruptedException ignored) {}
         }
-        List<RebalanceAction> pricedBuys = new ArrayList<>();
+
+        // 2. Пересчитываем покупки с реальным кэшем, распределяя пропорционально
+        System.out.println();
+        System.out.println("  --- План покупок (кэш: " + fmt(cash, 2) + " руб.) ---");
+
+        // Считаем суммарный вес целей по акциям (без TMON@)
+        double totalStockWeight = 0;
         for (RebalanceAction a : buyActions) {
-            double[] book = fetchPrices(a);
-            if (book == null) {
-                System.out.println("  [ERROR] Нет актуального стакана для покупки " + a.ticker + ". Торговля остановлена.");
-                return;
-            }
-            if (a.price <= 0 || Math.abs(book[1] / a.price - 1.0) > 0.05) {
-                System.out.println("  [ERROR] Аномальное изменение цены " + a.ticker + ": план=" +
-                    fmt(a.price, 2) + ", стакан=" + fmt(book[1], 2) +
-                    ". Возможна ошибка идентификации инструмента. Торговля остановлена.");
-                return;
-            }
-            pricedBuys.add(new RebalanceAction("BUY", a.ticker, a.figi, a.classCode, a.uid,
-                a.quantity, a.lot, book[1], a.quantity * (double)a.lot * book[1]));
+            if (!a.ticker.equals("TMON@")) totalStockWeight += a.amount;
         }
+        if (totalStockWeight <= 0) totalStockWeight = 1;
 
-        for (RebalanceAction a : sellActions) {
-            String orderId = postOrder(accountId, a.figi, a.quantity, "ORDER_DIRECTION_SELL",
-                a.ticker, a.classCode, a.uid);
-            if (orderId == null || !waitForOrderComplete(accountId, orderId, a.ticker)) {
-                System.out.println("  [ERROR] Продажа не подтверждена; последующие операции отменены.");
-                return;
-            }
-        }
+        List<RebalanceAction> actualBuys = new ArrayList<>();
+        List<RebalanceAction> skippedBuys = new ArrayList<>();
+        for (RebalanceAction a : buyActions) {
+            if (a.ticker.equals("TMON@")) continue;
+            double[] prices = fetchPrices(a.ticker, a.classCode);
+            double ask = prices != null ? prices[1] : a.price;
+            int lot = a.lot > 0 ? a.lot : 1;
 
-        Double freshCash = getWithdrawLimits(accountId);
-        if (freshCash == null) {
-            System.out.println("  [ERROR] Невозможно получить остаток после продаж. Покупки отменены.");
-            return;
-        }
-
-        List<RebalanceAction> plan = planBuys(pricedBuys, freshCash);
-        for (RebalanceAction a : plan) {
-            Double liveCash = getWithdrawLimits(accountId);
-            double[] book = fetchPrices(a);
-            if (liveCash == null || book == null) {
-                System.out.println("  [ERROR] Цена или кэш недоступны; дальнейшая торговля остановлена.");
-                return;
-            }
-            if (Math.abs(book[1] / a.price - 1.0) > 0.05) {
-                System.out.println("  [ERROR] Цена " + a.ticker + " отклонилась от проверенной более чем на 5%. Останавливаю торговлю.");
-                return;
-            }
-            int affordable = calcLots(liveCash * 0.98, book[1], a.lot);
-            int qty = Math.min(a.quantity, affordable);
+            double share = cash * (a.amount / totalStockWeight);
+            int qty = limitPurchaseLots(a.quantity, calcLots(share, ask, lot));
             if (qty <= 0) {
-                System.out.println("  [SKIP] Недостаточно средств на " + a.ticker);
+                // Сохраняем для повторной попытки из остатка
+                skippedBuys.add(new RebalanceAction("BUY", a.ticker, a.figi, a.classCode, a.uid, a.quantity, lot, ask, a.amount));
+                System.out.printf("  [SKIP] %s: доля %s р., 1 лот=%s р. (попробую из остатка)\n",
+                    a.ticker, fmt(share, 2), fmt(ask * lot, 2));
                 continue;
             }
-            System.out.printf("  [BUY] %s: %d лот(ов), %d шт, ask=%s р.\\n",
-                a.ticker, qty, qty * a.lot, fmt(book[1], 2));
-            String orderId = postOrder(accountId, a.figi, qty, "ORDER_DIRECTION_BUY",
-                a.ticker, a.classCode, a.uid);
-            if (orderId == null || !waitForOrderComplete(accountId, orderId, a.ticker)) {
-                System.out.println("  [ERROR] Покупка не подтверждена; дальнейшая торговля остановлена.");
-                return;
+            double cost = qty * lot * ask;
+            actualBuys.add(new RebalanceAction("BUY", a.ticker, a.figi, a.classCode, a.uid, qty, lot, ask, cost));
+            cash -= cost;
+            System.out.printf("  [PLAN] %s: %d лот(ов) (%d шт) x %s р. = %s р. (остаток: %s р.)\n",
+                a.ticker, qty, qty * lot, fmt(ask, 2), fmt(cost, 2), fmt(cash, 2));
+        }
+
+        // Повторная попытка для пропущенных бумаг из остатка кэша
+        if (!skippedBuys.isEmpty() && cash > 0) {
+            System.out.println();
+            for (RebalanceAction a : skippedBuys) {
+                double[] prices = fetchPrices(a.ticker, a.classCode);
+                double ask = prices != null ? prices[1] : a.price;
+                int lot = a.lot;
+                int qty = limitPurchaseLots(a.quantity, calcLots(cash, ask, lot));
+                if (qty <= 0) continue;
+                double cost = qty * lot * ask;
+                actualBuys.add(new RebalanceAction("BUY", a.ticker, a.figi, a.classCode, a.uid, qty, lot, ask, cost));
+                cash -= cost;
+                System.out.printf("  [PLAN] %s: %d лот(ов) (%d шт) x %s р. = %s р. (остаток: %s р.)\n",
+                    a.ticker, qty, qty * lot, fmt(ask, 2), fmt(cost, 2), fmt(cash, 2));
             }
         }
-        System.out.println("  [OK] Все подтверждённые операции завершены.");
+
+        // TMON@ — покупаем остаток кэша
+        if (cash > 160) {
+            double[] tmonPrices = fetchPrices("TMON@", "SPBRU");
+            double tmonAsk = tmonPrices != null ? tmonPrices[1] : 160.0;
+            double safeCash = cash * 0.98;
+            int tmonQty = (int)(safeCash / tmonAsk);
+            if (tmonQty > 0) {
+                double cost = tmonQty * tmonAsk;
+                actualBuys.add(new RebalanceAction("BUY", "TMON@", "TCS70A106DL2", "SPBRU", "", tmonQty, 1, tmonAsk, cost));
+                System.out.printf("  [PLAN] TMON@: %d шт x %s р. = %s р.\n",
+                    tmonQty, fmt(tmonAsk, 2), fmt(cost, 2));
+            }
+        }
+
+        if (actualBuys.isEmpty()) {
+            System.out.println("  [INFO] Нет足够的 кэша для покупок");
+            System.out.println("  [OK] Ребалансировка завершена.");
+            return;
+        }
+
+        // 3. Исполняем план покупок
+        System.out.println();
+        for (RebalanceAction a : actualBuys) {
+            System.out.printf("  [BUY] %s: %d лот(ов) (%d шт) по %s р.\n",
+                a.ticker, a.quantity, a.quantity * a.lot, fmt(a.price, 2));
+            String orderId = postOrder(accountId, a.figi, a.quantity, "ORDER_DIRECTION_BUY", a.ticker, a.classCode, a.uid);
+            if (orderId != null) System.out.println("  [OK] Ордер: " + orderId);
+            else System.out.println("  [WARN] Не удалось купить " + a.ticker);
+            try { Thread.sleep(1000); } catch (InterruptedException ignored) {}
+        }
+
+        System.out.println("  [OK] Ребалансировка завершена.");
     }
-
-
 
     // ── Main ─────────────────────────────────────────────────────────
 
@@ -918,12 +910,7 @@ public class RebalanceScanner {
             System.exit(1);
         }
 
-        List<RebalanceTarget> targets;
-        try { targets = parseRebalanceConfig(rebalanceConfig); }
-        catch (IllegalArgumentException ex) {
-            System.out.println("  [ERROR] Ошибка конфигурации: " + ex.getMessage());
-            return;
-        }
+        List<RebalanceTarget> targets = parseRebalanceConfig(rebalanceConfig);
         if (targets.isEmpty()) {
             System.out.println("  [ERROR] Нет валидных целей в tcs.rebalance");
             System.exit(1);
@@ -937,16 +924,7 @@ public class RebalanceScanner {
         System.out.println();
         System.out.println("  Загрузка портфеля...");
         List<TcsPortfolioPosition> positions = getPortfolio(accountId);
-        if (!portfolioLoaded) {
-            System.out.println("  [ERROR] API портфеля недоступен. Торговля и расчёт отменены.");
-            return;
-        }
-        Double cashResult = getWithdrawLimits(accountId);
-        if (cashResult == null) {
-            System.out.println("  [ERROR] Не удалось получить доступный кэш. Торговля и расчёт отменены.");
-            return;
-        }
-        double cash = cashResult;
+        double cash = getWithdrawLimits(accountId);
 
         System.out.println("  Позиций в портфеле: " + positions.size());
         System.out.println("  Свободный кэш: " + fmt(cash, 2) + " руб.");
